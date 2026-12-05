@@ -198,6 +198,8 @@ var (
 	completeSessionGrant    = backend.CompleteExtensionSessionGrant
 	queueCallbackURL        = backend.QueueExtensionCallbackURL
 	processPendingCallbacks = backend.ProcessPendingExtensionCallbacks
+	searchDeezerByISRC      = backend.SearchDeezerByISRC
+	customSearchExtension   = backend.CustomSearchWithExtension
 
 	stateFileMu       sync.Mutex
 	stagingCounter    atomic.Uint64
@@ -377,6 +379,9 @@ func runAsyncDownload(ctx context.Context, itemID, stagingDir string, reqMap map
 	}
 
 	coverURL := getStringAny(respMap, "cover_url", "CoverURL")
+	if coverURL == "" {
+		coverURL = getStringAny(reqMap, "cover_url", "CoverURL")
+	}
 	finalFilePath := filePath
 	transcoded := false
 
@@ -401,12 +406,28 @@ func runAsyncDownload(ctx context.Context, itemID, stagingDir string, reqMap map
 		}
 	}
 
-	// 2. METADATA & COVER INJECTION FOR NON-FLAC OR TRANSCODED CONTAINERS
-	// Native Rust backend already embeds Vorbis metadata & artwork for direct .flac downloads.
+	// 2. METADATA & COVER INJECTION + MISSING-ARTWORK FALLBACK
+	// Direct .flac files are tagged natively by Rust; if cover art is missing (e.g. no cover_url or failed cover fetch),
+	// fall back to Deezer/metadata lookup + FFmpeg cover injection.
 	fileExt := filepath.Ext(finalFilePath)
 	embedMeta, _ := reqMap["embed_metadata"].(bool)
-	if embedMeta && (transcoded || !strings.EqualFold(fileExt, ".flac")) {
-		embedMetadataWithFFmpeg(finalFilePath, fileExt, coverURL, respMap)
+	if embedMeta {
+		isDirectFlac := !transcoded && strings.EqualFold(fileExt, ".flac")
+		if isDirectFlac {
+			if !hasEmbeddedCover(finalFilePath) {
+				if coverURL == "" {
+					coverURL = resolveFallbackCoverURL(ctx, respMap, reqMap)
+				}
+				if coverURL != "" {
+					embedMetadataWithFFmpeg(finalFilePath, fileExt, coverURL, respMap, false)
+				}
+			}
+		} else {
+			if coverURL == "" && supportsCoverAttachment(fileExt) {
+				coverURL = resolveFallbackCoverURL(ctx, respMap, reqMap)
+			}
+			embedMetadataWithFFmpeg(finalFilePath, fileExt, coverURL, respMap, true)
+		}
 	}
 
 	// 3. MOVE TO FINAL DOWNLOAD DIRECTORY (isolated per itemID to avoid filename collisions)
@@ -430,64 +451,116 @@ func runAsyncDownload(ctx context.Context, itemID, stagingDir string, reqMap map
 	updateStateCompleted(itemID, finalFilePath)
 }
 
-func embedMetadataWithFFmpeg(finalFilePath, fileExt, coverURL string, respMap map[string]interface{}) {
+func supportsCoverAttachment(fileExt string) bool {
+	ext := strings.ToLower(strings.TrimSpace(fileExt))
+	return ext == ".flac" || ext == ".m4a" || ext == ".mp3"
+}
+
+func downloadCoverTempFile(basePath, coverURL string) string {
+	coverClient := &http.Client{Timeout: 15 * time.Second}
+	for attempt := 0; attempt < 2; attempt++ {
+		req, reqErr := http.NewRequest(http.MethodGet, coverURL, nil)
+		if reqErr != nil {
+			return ""
+		}
+		req.Header.Set("User-Agent", "Mornye/5.5.0")
+
+		httpResp, httpErr := coverClient.Do(req)
+		if httpErr != nil || httpResp == nil {
+			log.Printf("[DownloadAsync] Cover art download attempt %d failed: %v", attempt+1, httpErr)
+			continue
+		}
+		if httpResp.StatusCode != http.StatusOK {
+			_ = httpResp.Body.Close()
+			log.Printf("[DownloadAsync] Cover art download attempt %d returned HTTP %d", attempt+1, httpResp.StatusCode)
+			continue
+		}
+
+		// Limit cover download to 24 MiB to stay bounded.
+		data, readErr := io.ReadAll(io.LimitReader(httpResp.Body, 24<<20))
+		_ = httpResp.Body.Close()
+		if readErr != nil || len(data) == 0 {
+			log.Printf("[DownloadAsync] Cover art read attempt %d failed: %v", attempt+1, readErr)
+			continue
+		}
+
+		ext := ""
+		ctype := http.DetectContentType(data)
+		switch {
+		case strings.Contains(ctype, "jpeg"):
+			ext = ".jpg"
+		case strings.Contains(ctype, "png"):
+			ext = ".png"
+		case strings.Contains(ctype, "webp"):
+			ext = ".webp"
+		case strings.Contains(ctype, "gif"):
+			ext = ".gif"
+		default:
+			log.Printf("[DownloadAsync] Cover art download attempt %d returned non-image content-type %q", attempt+1, ctype)
+			continue
+		}
+		tmpCoverPath := basePath + ".cover" + ext
+		if writeErr := os.WriteFile(tmpCoverPath, data, 0600); writeErr != nil {
+			log.Printf("[DownloadAsync] Failed to write temp cover file: %v", writeErr)
+			return ""
+		}
+		return tmpCoverPath
+	}
+	return ""
+}
+
+func embedMetadataWithFFmpeg(finalFilePath, fileExt, coverURL string, respMap map[string]interface{}, includeTags bool) {
 	tempOutPath := finalFilePath + ".temp_final" + fileExt
 	baseArgs := []string{"-i", finalFilePath}
+	var tempCoverPath string
 	hasCover := false
-	tempCoverPath := finalFilePath + ".cover.jpg"
 
-	if coverURL != "" {
-		coverClient := &http.Client{Timeout: 10 * time.Second}
-		if httpResp, httpErr := coverClient.Get(coverURL); httpErr == nil && httpResp.StatusCode == http.StatusOK {
-			if coverFile, createErr := os.Create(tempCoverPath); createErr == nil {
-				_, _ = io.Copy(coverFile, httpResp.Body)
-				_ = coverFile.Close()
-				_ = httpResp.Body.Close()
-				baseArgs = append(baseArgs, "-i", tempCoverPath)
-				hasCover = true
-			} else {
-				_ = httpResp.Body.Close()
-			}
-		} else {
-			if httpResp != nil {
-				_ = httpResp.Body.Close()
-			}
-			log.Printf("[DownloadAsync] Cover art download failed: %v. Proceeding without cover.", httpErr)
+	if coverURL != "" && supportsCoverAttachment(fileExt) {
+		if tempCoverPath = downloadCoverTempFile(finalFilePath, coverURL); tempCoverPath != "" {
+			baseArgs = append(baseArgs, "-i", tempCoverPath)
+			hasCover = true
+			defer func() { _ = os.Remove(tempCoverPath) }()
 		}
 	}
 
-	baseArgs = append(baseArgs, "-map", "0:a")
+	if !hasCover && !includeTags {
+		return
+	}
+
+	baseArgs = append(baseArgs, "-map", "0:a", "-map_metadata", "0")
 	if hasCover {
 		baseArgs = append(baseArgs, "-map", "1:v", "-disposition:v", "attached_pic", "-c:a", "copy", "-c:v", "mjpeg")
 	} else {
 		baseArgs = append(baseArgs, "-c:a", "copy")
 	}
 
-	addMeta := func(ffmpegKey string, keys ...string) {
-		val := getStringAny(respMap, keys...)
-		if strings.TrimSpace(val) != "" {
-			baseArgs = append(baseArgs, "-metadata", fmt.Sprintf("%s=%s", ffmpegKey, val))
+	if includeTags {
+		addMeta := func(ffmpegKey string, keys ...string) {
+			val := getStringAny(respMap, keys...)
+			if strings.TrimSpace(val) != "" {
+				baseArgs = append(baseArgs, "-metadata", fmt.Sprintf("%s=%s", ffmpegKey, val))
+			}
 		}
-	}
-	addMetaNum := func(ffmpegKey string, keys ...string) {
-		val := getFloatAny(respMap, keys...)
-		if val > 0 {
-			baseArgs = append(baseArgs, "-metadata", fmt.Sprintf("%s=%d", ffmpegKey, int(val)))
+		addMetaNum := func(ffmpegKey string, keys ...string) {
+			val := getFloatAny(respMap, keys...)
+			if val > 0 {
+				baseArgs = append(baseArgs, "-metadata", fmt.Sprintf("%s=%d", ffmpegKey, int(val)))
+			}
 		}
-	}
 
-	addMeta("title", "title", "Title")
-	addMeta("artist", "artist", "Artist")
-	addMeta("album", "album", "Album")
-	addMeta("album_artist", "album_artist", "AlbumArtist")
-	addMeta("date", "release_date", "ReleaseDate")
-	addMeta("genre", "genre", "Genre")
-	addMeta("copyright", "copyright", "Copyright")
-	addMeta("composer", "composer", "Composer")
-	addMeta("comment", keyISRC, "ISRC")
-	addMeta("lyrics", "lyrics_lrc")
-	addMetaNum("track", "track_number", "TrackNumber")
-	addMetaNum("disc", "disc_number", "DiscNumber")
+		addMeta("title", "title", "Title")
+		addMeta("artist", "artist", "Artist")
+		addMeta("album", "album", "Album")
+		addMeta("album_artist", "album_artist", "AlbumArtist")
+		addMeta("date", "release_date", "ReleaseDate")
+		addMeta("genre", "genre", "Genre")
+		addMeta("copyright", "copyright", "Copyright")
+		addMeta("composer", "composer", "Composer")
+		addMeta("comment", keyISRC, "ISRC")
+		addMeta("lyrics", "lyrics_lrc")
+		addMetaNum("track", "track_number", "TrackNumber")
+		addMetaNum("disc", "disc_number", "DiscNumber")
+	}
 
 	if strings.EqualFold(fileExt, ".m4a") {
 		baseArgs = append(baseArgs, "-f", "mp4")
@@ -504,10 +577,10 @@ func embedMetadataWithFFmpeg(finalFilePath, fileExt, coverURL string, respMap ma
 	} else {
 		log.Printf("[DownloadAsync] FFmpeg tagging failed: %s", ffmpegStderr.String())
 		_ = os.Remove(tempOutPath)
-	}
-
-	if hasCover {
-		_ = os.Remove(tempCoverPath)
+		if hasCover && includeTags {
+			// Retry metadata tags alone so an incompatible cover image never strips audio tags.
+			embedMetadataWithFFmpeg(finalFilePath, fileExt, "", respMap, true)
+		}
 	}
 }
 
@@ -951,47 +1024,179 @@ func HandleDownloadFile(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func hasEmbeddedCover(filePath string) bool {
+	if filePath == "" {
+		return false
+	}
+	cmd := exec.Command("ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "stream=index", "-of", "csv=p=0", filePath)
+	output, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(output)) != ""
+}
+
+func splitArtistTokens(s string) []string {
+	f := func(r rune) bool {
+		return r == ',' || r == ';' || r == '&' || r == '/'
+	}
+	parts := strings.FieldsFunc(strings.ToLower(s), f)
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func artistNamesMatch(wantArtist, candArtist string) bool {
+	if wantArtist == "" {
+		return true
+	}
+	if candArtist == "" {
+		return false
+	}
+	if strings.Contains(candArtist, wantArtist) || strings.Contains(wantArtist, candArtist) {
+		return true
+	}
+	wantTokens := splitArtistTokens(wantArtist)
+	candTokens := splitArtistTokens(candArtist)
+	for _, wt := range wantTokens {
+		for _, ct := range candTokens {
+			if wt == ct {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func firstCoverFromSearch(ctx context.Context, isrc, trackName, artistName string) string {
+	query := strings.TrimSpace(trackName + " " + artistName)
+	if query == "" {
+		return ""
+	}
+	wantTrack := strings.ToLower(strings.TrimSpace(trackName))
+	wantArtist := strings.ToLower(strings.TrimSpace(artistName))
+	wantISRC := strings.ToUpper(strings.TrimSpace(isrc))
+
+	for _, providerID := range []string{"deezer", "apple-music"} {
+		raw, err := customSearchExtension(ctx, providerID, query, `{"type":"track","limit":5}`)
+		if err != nil || strings.TrimSpace(raw) == "" {
+			continue
+		}
+		var tracks []map[string]interface{}
+		if unmarshalErr := json.Unmarshal([]byte(raw), &tracks); unmarshalErr != nil {
+			continue
+		}
+		for _, tr := range tracks {
+			cover := getStringAny(tr, "cover_url", "images")
+			if cover == "" {
+				continue
+			}
+			if wantISRC != "" {
+				candISRC := strings.ToUpper(strings.TrimSpace(getStringAny(tr, keyISRC)))
+				if candISRC != "" && candISRC == wantISRC {
+					return cover
+				}
+			}
+			candName := strings.ToLower(strings.TrimSpace(getStringAny(tr, "name", "title")))
+			candArtist := strings.ToLower(strings.TrimSpace(getStringAny(tr, "artists", "artist")))
+			if wantTrack != "" && candName != "" && (strings.Contains(candName, wantTrack) || strings.Contains(wantTrack, candName)) {
+				if artistNamesMatch(wantArtist, candArtist) {
+					return cover
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func resolveFallbackCoverURL(ctx context.Context, respMap, reqMap map[string]interface{}) string {
+	lookupCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	isrc := strings.TrimSpace(getStringAny(respMap, keyISRC, "ISRC"))
+	if isrc == "" {
+		isrc = strings.TrimSpace(getStringAny(reqMap, keyISRC, "ISRC"))
+	}
+	itemID := getStringAny(reqMap, keyItemID)
+
+	if isrc != "" {
+		if rawMeta, err := searchDeezerByISRC(lookupCtx, isrc, itemID); err == nil {
+			var meta map[string]interface{}
+			if json.Unmarshal([]byte(rawMeta), &meta) == nil {
+				if cover := strings.TrimSpace(getStringAny(meta, "cover_url", "images")); cover != "" {
+					return cover
+				}
+			}
+		}
+	}
+
+	trackName := strings.TrimSpace(getStringAny(respMap, "title", "Title"))
+	if trackName == "" {
+		trackName = strings.TrimSpace(getStringAny(reqMap, "track_name"))
+	}
+	artistName := strings.TrimSpace(getStringAny(respMap, "artist", "Artist"))
+	if artistName == "" {
+		artistName = strings.TrimSpace(getStringAny(reqMap, "artist_name"))
+	}
+	return firstCoverFromSearch(lookupCtx, isrc, trackName, artistName)
+}
+
 func enrichRequestMetadataFromISRC(ctx context.Context, reqMap map[string]interface{}) {
 	if reqMap == nil {
 		return
 	}
-	isrc, _ := reqMap[keyISRC].(string)
-	isrc = strings.TrimSpace(isrc)
-	if isrc == "" {
-		return
-	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
 
-	tName, _ := reqMap["track_name"].(string)
-	aName, _ := reqMap["artist_name"].(string)
-	if strings.TrimSpace(tName) != "" && strings.TrimSpace(aName) != "" {
-		return
-	}
+	isrc := strings.TrimSpace(getStringAny(reqMap, keyISRC))
+	tName := strings.TrimSpace(getStringAny(reqMap, "track_name"))
+	aName := strings.TrimSpace(getStringAny(reqMap, "artist_name"))
+	albName := strings.TrimSpace(getStringAny(reqMap, "album_name"))
+	coverURL := strings.TrimSpace(getStringAny(reqMap, "cover_url", "CoverURL"))
 
-	itemID, _ := reqMap[keyItemID].(string)
-	rawMeta, err := backend.SearchDeezerByISRC(ctx, isrc, itemID)
-	if err != nil {
-		return
-	}
-
-	var meta map[string]interface{}
-	if err := json.Unmarshal([]byte(rawMeta), &meta); err != nil {
-		return
-	}
-
-	if strings.TrimSpace(tName) == "" {
-		if val, ok := meta["name"].(string); ok && strings.TrimSpace(val) != "" {
-			reqMap["track_name"] = sanitizeMetadataString(val)
+	if isrc != "" && (tName == "" || aName == "" || albName == "" || coverURL == "") {
+		itemID := getStringAny(reqMap, keyItemID)
+		if rawMeta, err := searchDeezerByISRC(lookupCtx, isrc, itemID); err == nil {
+			var meta map[string]interface{}
+			if json.Unmarshal([]byte(rawMeta), &meta) == nil {
+				if tName == "" {
+					if val, ok := meta["name"].(string); ok && strings.TrimSpace(val) != "" {
+						tName = sanitizeMetadataString(val)
+						reqMap["track_name"] = tName
+					}
+				}
+				if aName == "" {
+					if val, ok := meta["artists"].(string); ok && strings.TrimSpace(val) != "" {
+						aName = sanitizeMetadataString(val)
+						reqMap["artist_name"] = aName
+					}
+				}
+				if albName == "" {
+					if val, ok := meta["album_name"].(string); ok && strings.TrimSpace(val) != "" {
+						reqMap["album_name"] = sanitizeMetadataString(val)
+					}
+				}
+				if coverURL == "" {
+					if val := strings.TrimSpace(getStringAny(meta, "cover_url", "images")); val != "" {
+						coverURL = val
+						reqMap["cover_url"] = coverURL
+					}
+				}
+			}
 		}
 	}
-	if strings.TrimSpace(aName) == "" {
-		if val, ok := meta["artists"].(string); ok && strings.TrimSpace(val) != "" {
-			reqMap["artist_name"] = sanitizeMetadataString(val)
-		}
-	}
-	albName, _ := reqMap["album_name"].(string)
-	if strings.TrimSpace(albName) == "" {
-		if val, ok := meta["album_name"].(string); ok && strings.TrimSpace(val) != "" {
-			reqMap["album_name"] = sanitizeMetadataString(val)
+
+	if coverURL == "" {
+		embedMeta, hasEmbedFlag := reqMap["embed_metadata"].(bool)
+		if !hasEmbedFlag || embedMeta {
+			if foundCover := firstCoverFromSearch(lookupCtx, isrc, tName, aName); foundCover != "" {
+				reqMap["cover_url"] = foundCover
+			}
 		}
 	}
 }

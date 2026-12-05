@@ -2,7 +2,9 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -390,5 +392,81 @@ func TestDownloadStatesPersistence(t *testing.T) {
 		if s.Status != statusFailed || !strings.Contains(s.Error, "interrupted") {
 			t.Errorf("Active task was not correctly marked as failed: %+v", s)
 		}
+	}
+}
+
+func TestCoverURLEnrichmentFallback(t *testing.T) {
+	origISRC := searchDeezerByISRC
+	origSearch := customSearchExtension
+	defer func() {
+		searchDeezerByISRC = origISRC
+		customSearchExtension = origSearch
+	}()
+
+	// 1. Even when track_name and artist_name are provided, ISRC populates missing cover_url.
+	searchDeezerByISRC = func(_ context.Context, isrc, _ string) (string, error) {
+		if isrc == "INUM72501449" {
+			return `{"name":"KALYANI","artists":"ARJN","images":"https://cdn.example/kalyani.jpg"}`, nil
+		}
+		return "", fmt.Errorf("not found")
+	}
+	customSearchExtension = func(_ context.Context, _, _, _ string) (string, error) {
+		return "[]", nil
+	}
+
+	reqMap := map[string]interface{}{
+		"isrc":        "INUM72501449",
+		"track_name":  "KALYANI",
+		"artist_name": "ARJN",
+	}
+	enrichRequestMetadataFromISRC(context.Background(), reqMap)
+	if reqMap["cover_url"] != "https://cdn.example/kalyani.jpg" {
+		t.Fatalf("expected cover_url from ISRC lookup, got %v", reqMap["cover_url"])
+	}
+
+	// 2. When ISRC fails, falls back cleanly to search provider matching track & artist.
+	customSearchExtension = func(_ context.Context, providerID, _, _ string) (string, error) {
+		if providerID == "deezer" {
+			return `[{"name":"","artists":"","cover_url":"https://bad.example/empty.jpg"},{"name":"KALYANI","artists":"ARJN, KDS","cover_url":"https://cdn.example/search.jpg"}]`, nil
+		}
+		return "[]", nil
+	}
+	reqNoISRC := map[string]interface{}{
+		"track_name":  "KALYANI",
+		"artist_name": "ARJN",
+	}
+	enrichRequestMetadataFromISRC(context.Background(), reqNoISRC)
+	if reqNoISRC["cover_url"] != "https://cdn.example/search.jpg" {
+		t.Fatalf("expected cover_url from search fallback, got %v", reqNoISRC["cover_url"])
+	}
+}
+
+func TestDownloadCoverTempFileDetection(t *testing.T) {
+	pngHeader := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 1}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngHeader)
+	}))
+	defer srv.Close()
+
+	basePath := filepath.Join(t.TempDir(), "track.flac")
+	coverPath := downloadCoverTempFile(basePath, srv.URL)
+	if coverPath == "" {
+		t.Fatal("expected downloaded temp cover path")
+	}
+	defer os.Remove(coverPath)
+
+	if filepath.Ext(coverPath) != ".png" {
+		t.Fatalf("expected .png extension from content sniffing, got %s", coverPath)
+	}
+
+	// Non-image HTML response should be rejected instead of passed to ffmpeg.
+	htmlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("<html><body>blocked</body></html>"))
+	}))
+	defer htmlSrv.Close()
+	if bad := downloadCoverTempFile(basePath, htmlSrv.URL); bad != "" {
+		_ = os.Remove(bad)
+		t.Fatalf("expected non-image cover response to be rejected, got %s", bad)
 	}
 }
