@@ -41,7 +41,7 @@ linters-settings:
 
 issues:
   exclude-dirs:
-    - internal/go_backend
+    - internal/rust_backend
   exclude-rules:
     - path: _test\.go
       linters:

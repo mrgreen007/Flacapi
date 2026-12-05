@@ -6,6 +6,7 @@ bin/
 *.so
 *.dll
 *.dylib
+internal/rust_backend/target/
 
 # Local databases and downloaded tracks
 data/

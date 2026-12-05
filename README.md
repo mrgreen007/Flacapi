@@ -1,55 +1,50 @@
-# FLAC API HTTP Service
+# FLAC API HTTP Service (v2)
 
-A lightweight, robust Go-based HTTP wrapper for the **SpotiFLAC** download engine (`go_backend`). This service exposes endpoints mirroring the Android Gobindings, making the powerful FLAC/ALAC download logic accessible to web frontends, scripts, or external clients.
+A lightweight, robust Go HTTP service wrapping the upstream **Mornye** Rust download & extension engine (`mornye-desktop`). This service exposes clean REST endpoints over the Mornye backend, making FLAC/ALAC/Hi-Res search, metadata, lyrics, and download pipelines accessible to web frontends, scripts, and external clients.
 
 ---
 
 ## 🚀 Features
 
-- **Standard HTTP endpoints** translating Go/JSON payloads.
-- **Asynchronous Background Pipeline**: Translates blocking download requests into non-blocking async processes, polling for progress, and serving finished tracks directly via HTTP.
-- **Atomic Containment (Secure Staging)**: Isolates incoming data bytes in an isolated system temporary staging reservoir (`os.TempDir()/spotiflac_staging/`) during download, shielding active file locks and preventing concurrent request collisions.
-- **HTTP Delivery & Auto-Cleanup**: Serves final audio file packages through structured HTTP binary streams, executing immediate disk reclamation sweeps upon client download success.
-- **Ultra-Secure Sandbox Protection**: Dynamically clones extension runtime artifacts into the host system's isolated `os.TempDir()`. This shields you from Docker permission bottlenecks and ensures your git directory remains absolutely sterile.
-- **Zero-Maintenance Dynamic Synchronizers**: Translucently interrogates the community extension registry at boot, hot-patching broken runtime tokens and refreshing delivery mirrors automatically.
-- **Atomic Quality Sentinel**: Performs byte-level container inspection post-download; intercepting and automatically purging hidden codec downgrades before fallback cascades instantly engage.
-- **Smart Conversions & Tagging**: Injects ID3v2/Vorbis tag blocks natively and optionally normalizes disparate lossless sources (like ALAC) into pure FLAC formats via high-speed processing pipelines.
-- **Advanced Tracking Pipeline**: Implicit handle injection guarantees real-time speed, percentage, and status polling availability globally without manual client instrumentation.
-- **Automated Retention Sweeper**: Background ticker dynamically sweeps expired completed/failed downloads after configurable periods.
-- **Full Cross-Platform Compatibility**: Pure, isolated runtime engineering optimized natively for Windows, Mac, and Linux (Container-ready).
+- **Mornye Rust Engine (`mornye-desktop`)**: Powered by the upstream QuickJS/`rquickjs` extension runtime (`signedSession@3`, `preparedContext@1`, `downloadSegments@1`, `patternedFileTransform@1`), native FLAC tag/cover embedding, and `PlatformResolverChain` (Song.link Web, UniTune, MusicBrainz, Squigly).
+- **Asynchronous Background Pipeline**: Translates download requests into non-blocking async tasks with real-time progress and delta polling (`bytes_received`, `bytes_total`, `speed_mbps`, `stage`, `progress`).
+- **Isolated Staging & Auto-Cleanup**: Stages downloads in isolated per-job directories under `os.TempDir()/mornye_staging/` with directory grants, delivers finalized files over HTTP, and deletes served files immediately upon completion.
+- **Lossless Verification & Transcoding**: Verifies lossless streams post-download via `ffprobe` and optionally transcodes lossless ALAC `.m4a` into `.flac` (`FORCE_FLAC`).
+- **Encrypted Extension Settings & Dynamic Store Sync**: Persists extension settings encrypted via `FLACAPI_MASTER_KEY` (or auto-generated `data/.master_key`) and optionally auto-updates JS extensions from `mornyeapp/Mornye-Extension`.
+- **Automated Retention Sweeper**: Background ticker sweeps expired completed/failed download tasks and files after `FLACAPI_RETENTION_HOURS`.
 
 ---
 
 ## 🛠 Prerequisites
 
-- **Go**: Version `1.25` or higher (if compiling natively).
-- **FFmpeg / FFprobe**: Required system environment PATH availability for atomic tagging and codec inspection.
-- **Docker**: Fully integrated (includes internal FFmpeg distribution automatically).
+- **Go**: Version `1.26` or higher.
+- **Rust**: Version `1.100.1` (matching `internal/rust_backend/rust-toolchain.toml`) + C/C++ build tools (MSVC on Windows; `build-essential`, `pkg-config`, `clang`, and `libclang-dev` on Linux) to compile `mornye-desktop`.
+- **FFmpeg / FFprobe**: Required on `PATH` for codec verification, ALAC-to-FLAC transcoding, and non-FLAC tagging.
+- **Docker**: Multi-stage build compiles both `libmornye_desktop.so` and `flacapi` with `ffmpeg` included.
 
 ---
 
 ## 🏃 Getting Started
 
-### Option 1: Native Go (Local Dev)
+### Option 1: Native Build (Windows / Linux / macOS)
 
-1. **Build the binary**:
+1. **Build the Mornye Rust desktop library**:
+   ```powershell
+   Push-Location internal/rust_backend
+   cargo build --release --locked -p mornye-desktop
+   Pop-Location
+   ```
+2. **Build and run the Go HTTP server**:
    ```powershell
    go build -o flacapi ./cmd/server
-   ```
-2. **Run the server**:
-   ```powershell
    .\flacapi
    ```
-   *Or run instantly:*
-   ```powershell
-   go run ./cmd/server
-   ```
-   
-   The server starts on port `8080`.
+   On Linux/macOS, ensure `CGO_ENABLED=1` when building Go and either install `libmornye_desktop.so` to `/usr/local/lib` or keep it at `internal/rust_backend/target/release/libmornye_desktop.so` (or set `FLACAPI_MORNYE_LIB`).
+
+   The server listens on port `8080`.
 
 ### Option 2: Docker / Docker Compose
 
-To spin up the service in a containerized environment (with persistence for downloaded data):
 ```bash
 docker compose up --build
 ```
@@ -58,19 +53,18 @@ docker compose up --build
 
 ## 🔄 Syncing Submodules & Engine
 
-This project uses a vendored copy of the Go backend (`internal/go_backend`) and an `extensions` submodule. Keep them updated using the sync scripts.
+This project uses a vendored copy of the Rust backend (`internal/rust_backend`, from `mornyeapp/Mornye`) and an `extensions` submodule (`mornyeapp/Mornye-Extension`). Keep them updated using the sync scripts:
 
 > [!WARNING]
-> **Read-Only Directories**: The `extensions` and `internal/go_backend` directories are managed by upstream remote repositories. **Do not modify files inside these folders manually.** Any local changes will be overwritten during sync updates.
-
+> **Read-Only Directories**: The `extensions` and `internal/rust_backend` directories are managed by upstream remote repositories. **Do not modify files inside these folders manually.** Any local changes will be overwritten during sync updates.
 
 ### On Windows (PowerShell):
 ```powershell
 # Sync Extensions
 .\scripts\sync-extensions.ps1
 
-# Sync Go Backend (from SpotiFLAC-Mobile)
-.\scripts\sync-go-backend.ps1
+# Sync Rust Backend (from mornyeapp/Mornye)
+.\scripts\sync-rust-backend.ps1
 ```
 
 ### On Linux / WSL / Git Bash:
@@ -78,35 +72,35 @@ This project uses a vendored copy of the Go backend (`internal/go_backend`) and 
 # Sync Extensions
 sh ./scripts/sync-extensions.sh
 
-# Sync Go Backend
-sh ./scripts/sync-go-backend.sh
+# Sync Rust Backend (from mornyeapp/Mornye)
+sh ./scripts/sync-rust-backend.sh
 ```
 
 ---
 
-## 📋 API Endpoints
+## 📋 API Endpoints (v2)
 
-A quick overview of active endpoints is provided below. For request payload structures, field-by-field definitions, response schemas, and curl/PowerShell client integration examples, please refer to the comprehensive **[API Reference Documentation (API.md)](./API.md)**.
+For full request/response schemas and integration examples, see **[API.md](./API.md)**.
 
-### 🏥 System
-- **`GET /health`** — Quick server health check. Returns local status and upstream dependency health (checking `api.zarz.moe`).
-- **`GET/POST /api/v1/auth/callback`** — Handshake callback that receives the browser redirect or copy-pasted link (via query parameter `url` or JSON body key `url`) to finalize extension authentication.
+### 🏥 System & Auth
+- **`GET /health`** — Server health check and upstream `api.zarz.moe/v1/health` status.
+- **`GET/POST /api/v1/auth/callback`** — Completes `mornye://session-grant` verification challenges or `mornye://callback` OAuth handshakes.
 
 ### 📥 Downloads & Progress
-- **`POST /api/v1/download/strategy`** — Search and download audio asynchronously. Returns tracking `itemId` immediately.
-- **`GET /api/v1/download/progress?itemId=<itemId>`** — Poll status, progress percentage, and error tracking for an item.
-- **`GET /api/v1/download/progress/delta?since=<seq>`** — Retrieve delta updates since sequence number `<seq>`.
-- **`GET /api/v1/download/file?itemId=<itemId>`** — Stream the completed audio file binary. Automatically deletes the file from disk upon successful retrieval.
+- **`POST /api/v1/download/strategy`** — Queue an async download across enabled download extensions. Returns `itemId` immediately (`202 Accepted`).
+- **`GET /api/v1/download/progress?itemId=<itemId>`** — Poll task status, progress percentage, transfer metrics, errors, and any active `pending_auth` challenges.
+- **`GET /api/v1/download/progress/delta?since=<seq>`** — Retrieve incremental progress updates and removals since sequence `<seq>`.
+- **`GET /api/v1/download/file?itemId=<itemId>`** — Stream the finalized audio file and purge it from disk upon delivery.
+- **`POST /api/v1/download/item/clear`** — Clear progress state for `{ "itemId": "..." }`.
+- **`POST /api/v1/download/item/cancel`** — Cancel an active download `{ "itemId": "..." }`.
 
-### 🔄 Item Lifecycle Progress
-- **`POST /api/v1/download/item/init`** — Initialize tracking for an item. `{ "itemId": "..." }`.
-- **`POST /api/v1/download/item/finish`** — Mark an item as finished. `{ "itemId": "..." }`.
-- **`POST /api/v1/download/item/clear`** — Clear progress for an item. `{ "itemId": "..." }`.
-- **`POST /api/v1/download/item/cancel`** — Cancel an ongoing item download. `{ "itemId": "..." }`.
-
-### 🎵 Metadata & Lyrics
-- **`POST /api/v1/lyrics/get`** — Retrieve lyrics (LRC) for a track. `{ "spotifyId": "...", "trackName": "...", "artistName": "...", "durationMs": ... }`.
-
+### 🎵 Search, Catalog & Lyrics
+- **`POST /api/v1/search`** — Search an extension catalog (`service`, `query`, `options`).
+- **`POST /api/v1/catalog/availability`** — Resolve cross-platform track links (`spotifyId` / `isrc`).
+- **`POST /api/v1/catalog/resolve-id`** — Convert a Spotify track/album ID to Deezer metadata.
+- **`POST /api/v1/catalog/metadata`** — Fetch track/album/artist/playlist metadata from a provider.
+- **`POST /api/v1/catalog/resolve-url`** — Resolve a supported music service URL via extension URL handlers.
+- **`POST /api/v1/lyrics/get`** — Retrieve synchronized LRC lyrics (`spotifyId`, `trackName`, `artistName`, `durationMs`).
 
 ---
 
@@ -114,35 +108,36 @@ A quick overview of active endpoints is provided below. For request payload stru
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `FLACAPI_CONVERSION_STRATEGY` | Set to `FORCE_FLAC` to automatically convert all lossless deliveries to `.flac` format. | `ORIGINAL` |
-| `FLACAPI_AUTO_UPDATE_EXTENSIONS` | Toggle automated mirror synchronization on boot cycles. | `true` |
-| `FLACAPI_PROVIDER_PRIORITY` | Override fallback precedence chain (e.g., `apple-music,tidal-web`). | (System Default) |
-| `FLACAPI_EXTENSION_STORE_URL` | Supply a manual extension store URL/File registry overriding community defaults. | (Public Repo) |
-| `FLACAPI_APPLE_PROXY_KEY` | Authorization key enabling premium Apple Music provider proxy pipelines. | (Empty) |
-| `FLACAPI_TIDAL_MIRROR_URL` | Private custom endpoint string overriding standard Tidal web extraction vectors. | (Empty) |
-| `FLACAPI_TIDAL_TOKEN` | Dedicated scraper token injected implicitly into active Tidal payload requests. | (Empty) |
-| `FLACAPI_RETENTION_HOURS` | Number of hours completed/failed download tasks & files are retained before cleanup sweeps. | `2` |
+| `FLACAPI_CONVERSION_STRATEGY` | Set to `FORCE_FLAC` to transcode lossless ALAC `.m4a` to `.flac`. | `ORIGINAL` |
+| `FLACAPI_AUTO_UPDATE_EXTENSIONS` | Synchronize JS extensions with `Mornye-Extension` on startup. | `true` |
+| `FLACAPI_EXTENSION_STORE_URL` | Override extension registry GitHub repo or raw `registry.json` URL. | `https://github.com/mornyeapp/Mornye-Extension` |
+| `FLACAPI_PROVIDER_PRIORITY` | Comma-separated download provider fallback priority. | `tidal-web,qobuz-web,deezer,amazon,beatport,ytmusic-spotiflac,soundcloud,jiosaavn` |
+| `FLACAPI_MASTER_KEY` | 32-byte base64 encryption key for extension settings/credentials. | Auto-generated in `data/.master_key` |
+| `FLACAPI_ALLOW_PRIVATE_NETWORK` | Set to `true` to allow local/private custom endpoints (e.g. Jellyfin / local `hifi-api`). | `false` |
+| `FLACAPI_TIDAL_MIRROR_URL` | Custom Tidal download API URL (`tidal-web.downloadApiUrl`). | (Extension default) |
+| `FLACAPI_TIDAL_TOKEN` | Custom Tidal public client token (`tidal-web.publicToken`). | (Extension default) |
+| `FLACAPI_TIDAL_CUSTOM_ENDPOINT` | Self-hosted `hifi-api` base URL for `tidal-web`. | (Empty) |
+| `FLACAPI_QOBUZ_CUSTOM_ENDPOINT` | Self-hosted `qobuz-rest-api` base URL for `qobuz-web`. | (Empty) |
+| `FLACAPI_QOBUZ_CUSTOM_API_KEY` | Optional `X-API-Key` for `qobuz-web` custom endpoint. | (Empty) |
+| `FLACAPI_AMAZON_CUSTOM_ENDPOINT` | Self-hosted Amazon Music API base URL for `amazon`. | (Empty) |
+| `FLACAPI_AMAZON_CUSTOM_TOKEN` | Session JWT bearer token for `amazon` custom endpoint. | (Empty) |
+| `FLACAPI_RETENTION_HOURS` | Hours completed/failed download tasks & files are retained before cleanup. | `2` |
+| `FLACAPI_MORNYE_LIB` | Explicit path to `mornye_desktop.dll` / `libmornye_desktop.so` / `.dylib`. | Auto-detected |
 
 ---
 
 ## 🧼 Linting & CI/CD
 
-This repository uses **`golangci-lint`** to enforce clean code and catch potential bugs early. 
+Run linters locally (`.golangci.yml` excludes vendored `internal/rust_backend`):
 
-### GitHub Actions
-The repository is fully configured with a **GitHub Actions CI Workflow** (`.github/workflows/lint-build-test.yml`) that automatically runs both the linting suite and testing suite on every push or pull request to the `main` branch.
+```bash
+golangci-lint run
+```
 
-### Local Linting
-To run the linters locally:
-1. **Install golangci-lint**: Follow the [official installation guide](https://golangci-lint.run/welcome/install/).
-2. **Run the linter**:
-   ```bash
-   golangci-lint run
-   ```
-   *Note: This automatically picks up our `.golangci.yml` rules and safely ignores the vendored `internal/go_backend` directory.*
+GitHub Actions workflows in `.github/workflows/` automatically lint, build `mornye-desktop`, run `go test ./...`, and publish multi-arch Docker images on `v*` tags.
 
 ---
 
 ## 📄 License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.

@@ -7,6 +7,7 @@ flacapi.exe
 *.so
 *.dylib
 bin/
+internal/rust_backend/target/
 
 # Local data and cache
 data/

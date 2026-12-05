@@ -1,75 +1,41 @@
-# FLAC API HTTP Service — API Usage Documentation
+# FLAC API HTTP Service — v2 API Reference
 
-This document serves as the comprehensive API reference for clients interacting with the FLAC API HTTP Service. All API endpoints use standard JSON payloads and return structured JSON responses.
+This document describes the **v2** HTTP API exposed by Flacapi over the Mornye `rust_backend` (`mornye-desktop`) and `Mornye-Extension` runtime.
+
+> [!NOTE]
+> **v2 Breaking Changes**:
+> - Built-in Go downloaders and `use_extensions: false` were removed; all searches and downloads run through Mornye JS extensions.
+> - `apple-music` is now a `metadata_provider` + `lyrics_provider` only (passing `"service": "apple-music"` to `/api/v1/download/strategy` returns `400 Bad Request`).
+> - `pandora` was removed; `beatport`, `jiosaavn`, `jellyfin`, `bugs-music`, `melon-music`, and `genie-music` were added.
+> - `POST /api/v1/download/item/init`, `POST /api/v1/download/item/finish`, and `POST /api/v1/catalog/availability/platform` were removed.
+> - `POST /api/v1/catalog/availability` now returns `getTrackPlatformLinks`'s `{"platforms": {...}}` structure.
+> - `GET/POST /api/v1/auth/callback` standardizes on `mornye://session-grant` and `mornye://callback` URLs.
 
 ---
 
-## 1. General Configuration & Health
+## 1. Health Check
 
-### Health Check
-Verify the server is online and the API is reachable. The `upstream` block dynamically forwards the complete JSON payload from the upstream service's health endpoint (`https://api.zarz.moe/v1/health`) without filtering or stripping any keys.
+### `GET /health`
+Verifies the server is online and proxies upstream status from `https://api.zarz.moe/v1/health`.
 
-* **Endpoint**: `GET /health`
-* **Response Status**: `200 OK`
-* **Response Format (Example Degraded / Online)**:
+* **Response (`200 OK`)**:
   ```json
   {
     "status": "ok",
     "upstream": {
-      "status": "degraded",
-      "lastChecked": "2026-05-24T14:09:30.081Z",
-      "nextCheck": "2026-05-24T15:09:30.081Z",
-      "services": {
-        "apple": {
-          "label": "Apple Music",
-          "ok": false,
-          "status": 401,
-          "detail": "auth_required"
-        },
-        "tidal": {
-          "label": "Tidal",
-          "ok": true,
-          "status": 200,
-          "detail": "tid2_intermittent"
-        }
-      }
-    }
-  }
-  ```
-
-* **Response Format (Upstream Maintenance)**:
-  ```json
-  {
-    "status": "ok",
-    "upstream": {
-      "status": "maintenance",
-      "message": "Maintenance is in progress while we stabilize the server. Please try again later.",
-      "maintenance_until": "2026-05-25T04:15:35.000Z"
-    }
-  }
-  ```
-
-* **Response Format (Upstream Offline / Unreachable)**:
-  ```json
-  {
-    "status": "ok",
-    "upstream": {
-      "status": "offline",
-      "error": "Get \"https://api.zarz.moe/v1/health\": context deadline exceeded"
+      "status": "ok"
     }
   }
   ```
 
 ---
 
-## 2. Search & Downloads API
+## 2. Search & Downloads
 
-### Custom Search via Extension
-Query paginated artist tracks directly from the selected SpotiFLAC extension's music service catalog.
+### Custom Search via Extension — `POST /api/v1/search`
+Queries a loaded extension's catalog directly.
 
-* **Endpoint**: `POST /api/v1/search`
-* **Request Headers**: `Content-Type: application/json`
-* **Request Payload**:
+* **Request Body**:
   ```json
   {
     "service": "tidal-web",
@@ -79,39 +45,12 @@ Query paginated artist tracks directly from the selected SpotiFLAC extension's m
     }
   }
   ```
-* **Success Response Format**:
-  ```json
-  [
-    {
-      "id": "12345678",
-      "name": "Tum Hi Ho",
-      "artists": "Arijit Singh",
-      "album_name": "Aashiqui 2",
-      "album_artist": "Arijit Singh",
-      "duration_ms": 262000,
-      "images": "https://resources.tidal.com/images/1280x1280.jpg",
-      "release_date": "2019-12-29",
-      "track_number": 1,
-      "total_tracks": 10,
-      "disc_number": 1,
-      "total_discs": 1,
-      "isrc": "QM22L1901797",
-      "provider_id": "tidal",
-      "item_type": "track",
-      "album_type": "album",
-      "audio_quality": "HI_RES"
-    }
-  ]
-  ```
+* **Response (`200 OK`)**: JSON array of track/album/artist/playlist objects returned by the extension.
 
----
+### Download by Strategy — `POST /api/v1/download/strategy`
+Starts an asynchronous download through Mornye's download planner and extension fallback chain.
 
-### Download by Strategy
-The primary endpoint to initiate a background search, resolution, and download of audio tracks using native fallback strategies or SpotiFLAC extensions. This endpoint executes asynchronously and returns immediately.
-
-* **Endpoint**: `POST /api/v1/download/strategy`
-* **Request Headers**: `Content-Type: application/json`
-* **Request Payload**:
+* **Request Body**:
   ```json
   {
     "track_name": "Tum Hi Ho",
@@ -119,243 +58,161 @@ The primary endpoint to initiate a background search, resolution, and download o
     "album_name": "Aashiqui 2",
     "isrc": "QM22L1901797",
     "quality": "LOSSLESS",
-    "use_extensions": true,
     "service": "tidal-web",
+    "use_fallback": true,
     "conversion_strategy": "FORCE_FLAC",
     "embed_metadata": true,
-    "embed_lyrics": true,
-    "embed_max_quality_cover": true
+    "embed_lyrics": true
   }
   ```
 
-#### **Payload Parameters Reference Table**
-
-| Field | Type | Required | Description | Default / Allowed Values |
+#### Payload Parameters
+| Field | Type | Required | Description | Default / Allowed |
 | :--- | :--- | :--- | :--- | :--- |
-| `track_name` | string | Conditional* | The title of the track to search and download. | Optional ONLY if `isrc` supplied. |
-| `artist_name` | string | Conditional* | The artist name of the track. | Optional ONLY if `isrc` supplied. |
-| `album_name` | string | No | The album name to match against results. | Optional |
-| `isrc` | string | No | Optional high-precision unique lookup key. If supplied, names become optional. | Optional |
-| `quality` | string | No | Target audio download quality. If set to `LOSSLESS` or `HI_RES`, the API explicitly filters out lossy providers from the fallback chain. | Default: `LOSSLESS` (Allowed: `LOW`, `MEDIUM`, `HIGH`, `LOSSLESS`, `HI_RES`, `HI_RES_LOSSLESS`) |
-| `use_extensions` | boolean | No | Enable the SpotiFLAC JS extension run-times. | Default: `true` (Allowed: `true`, `false`) |
-| `service` | string | No | The specific extension provider to utilize first. | Default: fallback priority (Allowed: `amazon`, `apple-music`, `deezer`, `pandora`, `qobuz-web`, `soundcloud`, `spotify-web`, `tidal-web`, `ytmusic-spotiflac`) |
-| `use_fallback` | boolean | No | Enable automatic fallback to other active extensions if the chosen provider fails. If `quality` is `LOSSLESS`, fallback is strictly restricted to lossless providers only. | Default: `true` (Allowed: `true`, `false`) |
-| `conversion_strategy` | string | No | Choose whether to convert lossless `.m4a` to `.flac`. Lossy `.m4a` is never transcoded. | Default: `ORIGINAL` (Allowed: `ORIGINAL`, `FORCE_FLAC`) |
-| `embed_metadata` | boolean | No | Embed ID3v2/Vorbis tags into the audio container. | Default: `true` (Allowed: `true`, `false`) |
-| `embed_lyrics` | boolean | No | Fetch and embed synchronized LRC lyrics if available. | Default: `true` (Allowed: `true`, `false`) |
-| `embed_max_quality_cover` | boolean | No | Download and embed high-resolution cover photo. | Default: `true` (Allowed: `true`, `false`) |
-| `item_id` | string | No | Unique handle to distinctly track this specific download through asynchronous polling APIs. | Default: Generated automatically (e.g. `dl-1716480000000`) |
+| `track_name` | string | Conditional* | Track title. | Optional only if `isrc` is supplied |
+| `artist_name` | string | Conditional* | Artist name. | Optional only if `isrc` is supplied |
+| `album_name` | string | No | Album name for matching/tagging. | Optional |
+| `isrc` | string | No | ISRC code for exact lookup & enrichment. | Optional |
+| `quality` | string | No | Target audio quality. | `LOSSLESS` (`LOW`, `MEDIUM`, `HIGH`, `LOSSLESS`, `HI_RES`, `HI_RES_LOSSLESS`, or provider-specific IDs) |
+| `service` | string | No | Preferred `download_provider` extension ID. | Download providers: `tidal-web`, `qobuz-web`, `deezer`, `amazon`, `beatport`, `ytmusic-spotiflac`, `soundcloud`, `jiosaavn`, `jellyfin` |
+| `use_fallback` | boolean | No | Allow fallback to other download extensions on failure. | `true` |
+| `conversion_strategy` | string | No | `ORIGINAL` preserves ALAC `.m4a`; `FORCE_FLAC` transcodes lossless `.m4a` to `.flac`. | `ORIGINAL` |
+| `embed_metadata` | boolean | No | Embed tags and artwork. | `true` |
+| `embed_lyrics` | boolean | No | Fetch and embed lyrics when available. | `true` |
+| `item_id` | string | No | Custom client tracking ID. | Auto-generated (`dl-<timestamp>`) |
 
-#### **Success Response Format**
-Returns an asynchronous accepted confirmation containing the `itemId` immediately.
-
-* **Response Status**: `202 Accepted`
-```json
-{
-  "success": true,
-  "itemId": "dl-1716480000000",
-  "status": "preparing"
-}
-```
-
-#### **Error Response Format (Not Found)**
-```json
-{
-  "success": false,
-  "error": "No extension download providers available",
-  "error_type": "not_found"
-}
-```
+* **Response (`202 Accepted`)**:
+  ```json
+  {
+    "success": true,
+    "itemId": "dl-1716480000000",
+    "status": "preparing"
+  }
+  ```
 
 ---
 
-## 3. Progress Tracking & Lifecycles
+## 3. Progress Tracking & File Delivery
 
-### Get Single Progress
-Retrieve the progress status of a specific background download task by passing its `itemId` as a query parameter.
-
-* **Endpoint**: `GET /api/v1/download/progress?itemId=<itemId>`
-* **Response Format (Normal)**:
+### Get Single Progress — `GET /api/v1/download/progress?itemId=<itemId>`
+* **Response (`200 OK`)**:
   ```json
   {
     "item_id": "dl-1716480000000",
     "status": "downloading",
     "progress": 45.5,
+    "bytes_received": 4553420,
+    "bytes_total": 10000000,
+    "speed_mbps": 12.4,
+    "stage": "",
     "is_downloading": true
   }
   ```
-
-* **Response Format (Verification / CAPTCHA Required)**:
-  If a premium provider (like Tidal or Deezer) halts downloads due to verification checks, the server returns `status: failed` with a `verification_required` error, and appends a `pending_auth` list containing the active challenge URLs:
+* If an extension requires user verification (CAPTCHA), `pending_auth` is included:
   ```json
   {
     "item_id": "dl-1716480000000",
     "status": "failed",
     "progress": 0.0,
+    "bytes_received": 0,
+    "bytes_total": 0,
+    "speed_mbps": 0.0,
     "is_downloading": false,
-    "error": "verification_required: verification required",
+    "error": "verification_required: Verification required before download",
     "pending_auth": [
       {
         "extension_id": "tidal-web",
-        "auth_url": "https://api.zarz.moe/v2/challenge?cb=spotiflac%3A%2F%2Fsession-grant%3Fcb_version%3Dv2grant%26state%3Dtidal-web&id=chl_..."
+        "auth_url": "https://api.zarz.moe/v2/challenge?..."
       }
     ]
   }
   ```
 
-> [!TIP]
-> **Manual Verification Callback (API Only)**: 
-> Due to strict whitelist constraints enforced by the gateway server, automatic redirects to local HTTP hosts are blocked. 
-> 1. The client should display a verification button/link using the returned `auth_url`.
-> 2. The user clicks it, completes the CAPTCHA in their browser, and clicks the **"Copy link"** button on the gateway success page.
-> 3. The client hits the API endpoint `/api/v1/auth/callback` to complete the handshake:
-> 
->    **Single-Parameter GET Pattern (Recommended)**:
->    ```bash
->    GET /api/v1/auth/callback?url=spotiflac%3A%2F%2Fsession-grant%3Fcb_version%3Dv2grant%26state%3Ddeezer%26grant%3Dgr_ya1E...
->    ```
-> 
->    **Single-Parameter JSON POST Pattern**:
->    ```json
->    {
->      "url": "spotiflac://session-grant?cb_version=v2grant&state=deezer&grant=gr_ya1E..."
->    }
->    ```
-> 
->    **Response Body**:
->    ```json
->    {
->      "success": true,
->      "message": "Successfully verified and loaded session keys for extension 'deezer'."
->    }
->    ```
+### Get Progress Delta — `GET /api/v1/download/progress/delta?since=<seq>`
+Returns incremental progress updates and removed item IDs since sequence `<seq>`.
+```json
+{
+  "seq": 102,
+  "reset": false,
+  "items": {
+    "dl-1716480000000": {
+      "item_id": "dl-1716480000000",
+      "bytes_total": 10000000,
+      "bytes_received": 4820000,
+      "progress": 48.2,
+      "speed_mbps": 11.8,
+      "is_downloading": true,
+      "status": "downloading"
+    }
+  },
+  "removed": ["dl-1716479999000"]
+}
+```
 
-> [!TIP]
-> **Status Lifecycle**: The status will progress from `preparing` $\rightarrow$ `downloading` $\rightarrow$ `finalizing` (transcoding & tagging) $\rightarrow$ `completed` or `failed`. If the download fails, the response will include an `error` field detailing the failure (e.g. `quality_rejected: Provided stream failed final lossless assertion test` if the provider returned lossy audio when lossless was requested).
+### Clear / Cancel Item
+* **`POST /api/v1/download/item/clear`** — `{ "itemId": "..." }` → `{"success": true}`
+* **`POST /api/v1/download/item/cancel`** — `{ "itemId": "..." }` → `{"success": true}`
 
-### Get Progress Delta (Polling)
-Optimized delta polling for UI clients, returning only progress changes and removed items since a particular sequence number. Progress is returned as a 100-based percentage rounded to at most 1 decimal place.
+### Retrieve Finalized File — `GET /api/v1/download/file?itemId=<itemId>`
+Streams the completed audio file (`200 OK`, `application/octet-stream`, `Content-Disposition: attachment; filename="..."`) and removes the file and state entry from disk upon completion.
+* `409 Conflict` if still in progress; `410 Gone` if failed; `404 Not Found` if unknown or already purged.
 
-* **Endpoint**: `GET /api/v1/download/progress/delta?since=<sequence_number>`
-* **Response Format**:
+---
+
+## 4. Auth Callback
+
+### `GET` or `POST /api/v1/auth/callback`
+Completes signed-session grants (`mornye://session-grant?grant=...&state=<extension_id>`) or OAuth callbacks (`mornye://callback?code=...&state=<extension_id>`).
+
+* **GET Example**:
+  ```bash
+  GET /api/v1/auth/callback?url=mornye%3A%2F%2Fsession-grant%3Fcb_version%3Dv2grant%26state%3Dtidal-web%26grant%3Dgr_...
+  ```
+* **POST Example**:
   ```json
   {
-    "seq": 102,
-    "reset": false,
-    "items": {
-      "item-001": {
-        "item_id": "item-001",
-        "progress": 48.2,
-        "is_downloading": true,
-        "status": "downloading"
-      }
-    },
-    "removed": ["item-002"]
+    "url": "mornye://session-grant?cb_version=v2grant&state=tidal-web&grant=gr_..."
   }
   ```
-
-### Initialize Item Progress
-Initialize background progress tracking for a specific download item ID.
-
-* **Endpoint**: `POST /api/v1/download/item/init`
-* **Request Payload**:
+* **Response (`200 OK`)**:
   ```json
   {
-    "itemId": "item-001"
-  }
-  ```
-* **Response**:
-  ```json
-  {
-    "success": true
-  }
-  ```
-
-### Finish Item Progress
-Mark the progress tracking of a download item ID as finished/completed.
-
-* **Endpoint**: `POST /api/v1/download/item/finish`
-* **Request Payload**:
-  ```json
-  {
-    "itemId": "item-001"
-  }
-  ```
-* **Response**:
-  ```json
-  {
-    "success": true
-  }
-  ```
-
-### Clear Item Progress
-Remove progress tracking state/records of a completed item from the memory cache.
-
-* **Endpoint**: `POST /api/v1/download/item/clear`
-* **Request Payload**:
-  ```json
-  {
-    "itemId": "item-001"
-  }
-  ```
-* **Response**:
-  ```json
-  {
-    "success": true
-  }
-  ```
-
-### Cancel Download Item
-Cancel an active background download task by its item ID.
-
-* **Endpoint**: `POST /api/v1/download/item/cancel`
-* **Request Payload**:
-  ```json
-  {
-    "itemId": "item-001"
-  }
-  ```
-* **Response**:
-  ```json
-  {
-    "success": true
+    "success": true,
+    "message": "Successfully verified and loaded session keys for extension 'tidal-web'."
   }
   ```
 
 ---
 
-## 4. File Delivery & Retrieval API
+## 5. Catalog, URL Resolution & Lyrics
 
-### Retrieve Finalized File
-Download the completed audio file from the server. Once successfully downloaded by the client, the file is automatically purged from the server's disk to free up resources.
-
-* **Endpoint**: `GET /api/v1/download/file?itemId=<itemId>`
-* **Response Status**: 
-  * `200 OK` (Streams file binary)
-  * `400 Bad Request` (If download is still in progress)
-  * `410 Gone` (If download failed or has already been retrieved/purged)
-* **Response Headers**:
-  * `Content-Type: application/octet-stream`
-  * `Content-Disposition: attachment; filename="Arijit Singh - Tum Hi Ho.flac"`
-
----
-
-## 5. Lyrics Management
-
-### Get LRC Lyrics
-Fetch synchronized LRC lyrics for a track from Spotify ID, names, and duration.
-
-* **Endpoint**: `POST /api/v1/lyrics/get`
-* **Request Payload**:
+### Cross-Platform Links — `POST /api/v1/catalog/availability`
+Resolves cross-platform streaming links via Mornye's `PlatformResolverChain` (Song.link Web, UniTune, MusicBrainz, Squigly).
+* **Request**: `{ "spotifyId": "4pt7mS6v697u697", "isrc": "QM22L1901797" }`
+* **Response**:
   ```json
   {
-    "spotifyId": "4pt7mS6v697u697",
-    "trackName": "Tum Hi Ho",
-    "artistName": "Arijit Singh",
-    "durationMs": 262000
+    "platforms": {
+      "tidal": "https://tidal.com/browse/track/...",
+      "deezer": "https://www.deezer.com/track/...",
+      "amazonMusic": "https://music.amazon.com/...",
+      "qobuz": "https://open.qobuz.com/track/..."
+    }
   }
   ```
-* **Response Format**:
+
+### Spotify → Deezer ID Resolution — `POST /api/v1/catalog/resolve-id`
+* **Request**: `{ "resourceType": "track", "spotifyId": "4pt7mS6v697u697" }`
+
+### Provider Metadata — `POST /api/v1/catalog/metadata`
+* **Request**: `{ "providerId": "tidal-web", "resourceType": "track", "resourceId": "12345678" }`
+
+### Resolve Service URL — `POST /api/v1/catalog/resolve-url`
+* **Request**: `{ "url": "https://tidal.com/browse/track/12345678" }`
+
+### Get Lyrics — `POST /api/v1/lyrics/get`
+* **Request**: `{ "spotifyId": "...", "trackName": "Tum Hi Ho", "artistName": "Arijit Singh", "durationMs": 262000 }`
+* **Response**:
   ```json
   {
     "lyrics": "[00:10.50]Hum tere bin ab reh nahi sakte...",
@@ -367,228 +224,70 @@ Fetch synchronized LRC lyrics for a track from Spotify ID, names, and duration.
 
 ---
 
-## 6. Catalog & Availability API
+## 6. End-to-End Flow Example
 
-### Check Track Availability
-Check if a track is available across platforms using its Spotify ID or ISRC code.
-
-* **Endpoint**: `POST /api/v1/catalog/availability`
-* **Payload**:
-  ```json
-  {
-    "spotifyId": "4pt7mS6v697u697",
-    "isrc": "QM22L1901797"
-  }
-  ```
-* **Response**:
-  ```json
-  {
-    "spotify_id": "4pt7mS6v697u697",
-    "tidal": true,
-    "amazon": true,
-    "qobuz": false,
-    "deezer": true,
-    "youtube": true,
-    "tidal_id": "12345678",
-    "deezer_id": "87654321",
-    "tidal_url": "https://tidal.com/track/...",
-    "deezer_url": "https://deezer.com/track/..."
-  }
-  ```
-
-### Check Availability By Platform ID
-Check if an entity (track, album, playlist) is available on a specific music platform.
-
-* **Endpoint**: `POST /api/v1/catalog/availability/platform`
-* **Payload**:
-  ```json
-  {
-    "platform": "tidal",
-    "entityType": "track",
-    "entityId": "12345678"
-  }
-  ```
-* **Response**:
-  ```json
-  {
-    "available": true
-  }
-  ```
-
-### Cross-Platform ID Resolution
-Resolve a Spotify ID into a corresponding Deezer ID.
-
-* **Endpoint**: `POST /api/v1/catalog/resolve-id`
-* **Payload**:
-  ```json
-  {
-    "resourceType": "track",
-    "spotifyId": "4pt7mS6v697u"
-  }
-  ```
-* **Response**:
-  ```json
-  {
-    "deezer_id": "123456"
-  }
-  ```
-
-### Fetch Provider Metadata
-Fetch raw metadata from any supported extension provider.
-
-* **Endpoint**: `POST /api/v1/catalog/metadata`
-* **Payload**:
-  ```json
-  {
-    "providerId": "tidal-web",
-    "resourceType": "track",
-    "resourceId": "12345678"
-  }
-  ```
-* **Response**:
-  ```json
-  {
-    "track": {
-      "id": "12345678",
-      "name": "Tum Hi Ho",
-      "artists": "Arijit Singh",
-      "duration_ms": 262000,
-      "provider_id": "tidal-web"
-    }
-  }
-  ```
-
----
-
-## 7. Client Integration Examples
-
-### PowerShell
-```powershell
-$body = @{
-    track_name = "Tum Hi Ho"
-    artist_name = "Arijit Singh"
-    album_name = "Aashiqui 2"
-    quality = "LOSSLESS"
-    use_extensions = $true
-    service = "tidal-web"
-    embed_metadata = $true
-    embed_max_quality_cover = $true
-} | ConvertTo-Json
-
-$response = Invoke-RestMethod -Uri "http://localhost:8080/api/v1/download/strategy" -Method Post -Body $body -ContentType "application/json"
-$response | Format-List
-```
-
-### Curl (Bash / CLI)
+### Step 1: Health Check
 ```bash
-curl -X POST http://localhost:8080/api/v1/download/strategy \
-     -H "Content-Type: application/json" \
-     -d '{
-       "track_name": "Tum Hi Ho",
-       "artist_name": "Arijit Singh",
-       "album_name": "Aashiqui 2",
-       "quality": "LOSSLESS",
-       "use_extensions": true,
-       "service": "tidal-web",
-       "embed_metadata": true,
-       "embed_max_quality_cover": true
-     }'
+curl -s http://localhost:8080/health
 ```
 
----
+### Step 2: Search for a Track (or Resolve a URL)
+```bash
+curl -s -X POST http://localhost:8080/api/v1/search \
+  -H "Content-Type: application/json" \
+  -d '{"service":"tidal-web","query":"Tum Hi Ho Arijit Singh","options":{"type":"track"}}'
+```
 
-## 🏁 8. Example API Call Flow
-
-Here is a comprehensive blueprint of a standard end-to-end interactive UI lifecycle using the Flacapi interface:
-
-### Step 1: Ensure Server Readiness
-The client initializes by verifying connectivity to the active server and checking system status:
-* **Request**: `GET http://localhost:8080/health` (or similar baseline GET ping)
-* **Pre-Flight Check**: Verify status is `"ok"` and inspect upstream dependency availability.
-
-### Step 2: Discover Song via Direct Search
-A user enters **"Arijit Singh"** into your interface search bar. The client triggers a provider lookup to gather accurate results:
-* **Request**: `POST http://localhost:8080/api/v1/search`
-* **Payload**:
-  ```json
-  {
-    "service": "apple-music",
-    "query": "Arijit",
-    "options": {
-      "type": "track"
-    }
-  }
-  ```
-* **Discovery**: The search returns detailed track object lists. The client extracts the target's unique persistent identifier (**ISRC: `"QM22L1901797"`**) from the list results.
-
-### Step 3: Check Catalog Availability (Using ISRC Only)
-Before starting, the client queries the aggregator engine using ONLY the ISRC to confirm licensing availability across lossless networks:
-* **Request**: `POST http://localhost:8080/api/v1/catalog/availability`
-* **Payload**:
-  ```json
-  {
-    "isrc": "QM22L1901797"
-  }
-  ```
-* **Analysis**: The engine confirms the ISRC is fully active and playable on `tidal: true` and `amazon: true`.
-
-### Step 4: Dispatch Master Quality Download (Smart Async Route)
-The client initiates the download. Crucially, the endpoint returns immediately with a tracking `itemId`:
-* **Request**: `POST http://localhost:8080/api/v1/download/strategy`
-* **Payload**:
-  ```json
-  {
-    "isrc": "QM22L1901797",
+### Step 3: Start Async Download
+```bash
+curl -s -X POST http://localhost:8080/api/v1/download/strategy \
+  -H "Content-Type: application/json" \
+  -d '{
+    "track_name": "Tum Hi Ho",
+    "artist_name": "Arijit Singh",
+    "album_name": "Aashiqui 2",
+    "service": "tidal-web",
     "quality": "LOSSLESS",
-    "use_extensions": true,
-    "conversion_strategy": "FORCE_FLAC"
-  }
-  ```
-* **Response**: `202 Accepted` returning `{"success": true, "itemId": "dl-12345", "status": "preparing"}`.
+    "use_fallback": true,
+    "embed_metadata": true,
+    "embed_lyrics": true
+  }'
+```
+Returns:
+```json
+{"success":true,"itemId":"dl-1716480000000","status":"preparing"}
+```
 
-### Step 5: Poll Progress Until Completed
-A background thread polls the filtered progress endpoint using the returned `itemId`:
-* **Request**: `GET http://localhost:8080/api/v1/download/progress?itemId=dl-12345`
-* **Completed Poll Return**:
+### Step 4: Poll Progress
+```bash
+curl -s "http://localhost:8080/api/v1/download/progress?itemId=dl-1716480000000"
+```
+
+* **If verification (CAPTCHA) is required**, `"status"` becomes `"failed"` with `"pending_auth"`:
   ```json
   {
-    "item_id": "dl-12345",
-    "status": "completed",
-    "progress": 100.0,
-    "is_downloading": false
+    "item_id": "dl-1716480000000",
+    "status": "failed",
+    "error": "verification_required: Verification required before download",
+    "pending_auth": [
+      {
+        "extension_id": "tidal-web",
+        "auth_url": "https://api.zarz.moe/v2/challenge?id=..."
+      }
+    ]
   }
   ```
+  1. Open `pending_auth[0].auth_url` in a browser and solve the challenge.
+  2. Copy the resulting `mornye://session-grant?...` redirect URL and submit it:
+     ```bash
+     curl -s -X POST http://localhost:8080/api/v1/auth/callback \
+       -H "Content-Type: application/json" \
+       -d '{"url":"mornye://session-grant?cb_version=v2grant&state=...&grant=gr_..."}'
+     ```
+  3. Re-run **Step 3** (returns a new or reused `itemId`) and poll **Step 4** until `"status": "completed"` and `"progress": 100`.
 
-### Step 6: Pull Finished File over HTTP
-Once status is `completed`, the client downloads the track directly from the server. The server deletes the file from disk upon successful transfer completion:
-* **Request**: `GET http://localhost:8080/api/v1/download/file?itemId=dl-12345`
-* **Response**: `200 OK` with binary file stream.
-* **Victory State**: The client has the fully tagged, verified lossless FLAC file locally, and the server's disk space is instantly reclaimed!
-
----
-
-## 9. System Administration & Environment Configuration
-
-The FLAC API Server is highly configurable via standard System Environment Variables. You can define these in a local `.env` file in the server root or export them directly in your Docker container stack.
-
-| Environment Variable | Type | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `FLACAPI_CONVERSION_STRATEGY` | string | `ORIGINAL` | Set to `ORIGINAL` to deliver raw native lossless formats (e.g. `.m4a`). Set to `FORCE_FLAC` to force internal FFmpeg conversion to `.flac` containers always. |
-| `FLACAPI_PROVIDER_PRIORITY` | list | *See Default* | Comma-separated string explicitly prioritizing extension traversal (e.g., `qobuz-web,apple-music`). |
-| `FLACAPI_AUTO_UPDATE_EXTENSIONS` | boolean | `true` | Enable or disable dynamic mirror synchronization on startup. Set to `false` to lock package versions. |
-| `FLACAPI_EXTENSION_STORE_URL` | string | (Public Repo) | Override the SpotiFLAC community repository URL with your own manual link or local file tree. |
-| `FLACAPI_APPLE_PROXY_KEY` | string | (Empty) | Custom authorized key for third-party premium Apple Music proxy nodes. |
-| `FLACAPI_TIDAL_MIRROR_URL` | string | (Empty) | Hard-override standard Tidal web scraper mirror with your own custom private endpoint URL. |
-| `FLACAPI_TIDAL_TOKEN` | string | (Empty) | Custom Tidal Public Client Token injected directly into backend scraping request streams. |
-| `FLACAPI_RETENTION_HOURS` | integer | `2` | Number of hours completed or failed download tasks/files are retained on the server before automated cleanup sweeps. |
-
-#### **Standard Provider Baseline Sequence**
-If `FLACAPI_PROVIDER_PRIORITY` is not explicitly declared, the engine traverses loaded services in the following persistent hierarchy:
-1. `apple-music`
-2. `tidal-web`
-3. `qobuz-web`
-4. `deezer`
-5. `amazon`
-6. `ytmusic-spotiflac`
-7. `soundcloud`
-8. `pandora`
+### Step 5: Download Final Audio File
+```bash
+curl -OJ "http://localhost:8080/api/v1/download/file?itemId=dl-1716480000000"
+```
+This streams the audio file (`Content-Disposition: attachment; filename="..."`) and removes it from server storage upon completion.
