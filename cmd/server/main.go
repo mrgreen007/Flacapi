@@ -11,14 +11,15 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/gorilla/handlers"
 
-	go_backend "github.com/zarz/spotiflac_android/go_backend"
 	"sabuj.in/flacapi/internal/api"
+	"sabuj.in/flacapi/internal/backend"
 )
 
 func loadDotEnv() {
@@ -59,7 +60,7 @@ func loadDotEnv() {
 				val = strings.Trim(val, `"'`)
 			}
 			if os.Getenv(key) == "" { // Don't override already set shell vars
-				os.Setenv(key, val)
+				_ = os.Setenv(key, val)
 			}
 		}
 	}
@@ -88,85 +89,118 @@ func main() {
 	}
 
 	// Ensure directories exist
-	if err := os.MkdirAll(absDataDir, 0755); err != nil {
-		log.Fatalf("Failed to create data directory %s: %v", absDataDir, err)
+	if mkErr := os.MkdirAll(absDataDir, 0755); mkErr != nil {
+		log.Fatalf("Failed to create data directory %s: %v", absDataDir, mkErr)
 	}
-	if err := os.MkdirAll(absExtDir, 0755); err != nil {
-		log.Fatalf("Failed to create extensions directory %s: %v", absExtDir, err)
+	if mkErr := os.MkdirAll(absExtDir, 0755); mkErr != nil {
+		log.Fatalf("Failed to create extensions directory %s: %v", absExtDir, mkErr)
 	}
-	if err := os.MkdirAll(absDownloadsDir, 0755); err != nil {
-		log.Fatalf("Failed to create downloads directory %s: %v", absDownloadsDir, err)
+	if mkErr := os.MkdirAll(absDownloadsDir, 0755); mkErr != nil {
+		log.Fatalf("Failed to create downloads directory %s: %v", absDownloadsDir, mkErr)
 	}
 
 	// Determine active source extensions directory
 	srcExtDir := absExtDir
-	if _, err := os.Stat(filepath.Join(absExtDir, "extensions")); err == nil {
+	if _, statErr := os.Stat(filepath.Join(absExtDir, "extensions")); statErr == nil {
 		srcExtDir = filepath.Join(absExtDir, "extensions")
 	}
 
 	// Point run-time extensions to the system temporary pool to prevent volume mount permission issues in containers
-	runExtDir := filepath.Join(os.TempDir(), "spotiflac_extensions_run")
+	runExtDir := filepath.Join(os.TempDir(), "mornye_extensions_run")
 	_ = os.RemoveAll(runExtDir)
-	if err := os.MkdirAll(runExtDir, 0755); err != nil {
-		log.Fatalf("Failed to create run-time extensions directory %s: %v", runExtDir, err)
+	if mkErr := os.MkdirAll(runExtDir, 0755); mkErr != nil {
+		log.Fatalf("Failed to create run-time extensions directory %s: %v", runExtDir, mkErr)
 	}
 
 	// Flush any residual garbage accumulated from abrupt crashes in transaction staging pools
-	_ = os.RemoveAll(filepath.Join(os.TempDir(), "spotiflac_staging"))
+	_ = os.RemoveAll(filepath.Join(os.TempDir(), "mornye_staging"))
 
-	// Copy .spotiflac-ext packages to the run-time directory
-	if err := copyExtensions(srcExtDir, runExtDir); err != nil {
-		log.Printf("Warning: Failed to copy extension packages from %s to %s: %v", srcExtDir, runExtDir, err)
+	// Copy JavaScript extension packages to the run-time directory
+	if copyErr := copyExtensions(srcExtDir, runExtDir); copyErr != nil {
+		log.Printf("Warning: Failed to copy extension packages from %s to %s: %v", srcExtDir, runExtDir, copyErr)
 	}
 
-	// Configure handler base directory
+	// Configure handler base directory & state
 	api.DataDir = absDataDir
+	api.DefaultDownloadDir = absDownloadsDir
+	api.AdditionalAllowedDirs = append(api.AdditionalAllowedDirs, absDownloadsDir)
 	api.LoadDownloadStates()
 
-	// Global Branding: Explicitly declare app context versioning to assure compatibility with remote API user-agent gating
-	go_backend.SetAppVersion("1.2.2")
-
-	// Initialize backend default download folder and setup path safety boundaries
-	defaultDownloadPath := absDownloadsDir
-	// Allow and record independent download mount so SafePath grants access
-	api.AdditionalAllowedDirs = append(api.AdditionalAllowedDirs, absDownloadsDir)
-	go_backend.AllowDownloadDir(absDownloadsDir)
-
-	api.DefaultDownloadDir = defaultDownloadPath
-
-	// Map custom conversion strategy for container finalization behaviors
 	if convStrat := os.Getenv("FLACAPI_CONVERSION_STRATEGY"); convStrat != "" {
 		api.ConversionStrategy = strings.TrimSpace(convStrat)
 	}
 
-	if err := go_backend.SetDownloadDirectory(defaultDownloadPath); err != nil {
-		log.Printf("Warning: Failed to set default download directory: %v", err)
+	// Initialize mornye-desktop Rust backend
+	if initErr := backend.Init(backend.Config{
+		AppSupportDir: absDataDir,
+		DocumentsDir:  absDownloadsDir,
+		TempDir:       os.TempDir(),
+		AppVersion:    "5.5.0",
+	}); initErr != nil {
+		log.Fatalf("Failed to initialize mornye-desktop backend: %v", initErr)
 	}
-	go_backend.AllowDownloadDir(absDataDir)
 
-	// Inject optional dynamic runtime configurations derived from environment scope
-	bootstrapExtensionConfigs(absDataDir)
+	masterKey, err := backend.EnsureMasterKey(absDataDir)
+	if err != nil {
+		log.Fatalf("Failed to prepare extension storage master key: %v", err)
+	}
 
 	// Bootstrap extension system using the clean run-time directory
-	if err := go_backend.InitExtensionSystem(runExtDir, absDataDir); err != nil {
-		log.Printf("Warning: Failed to initialize extension system: %v", err)
+	if sysErr := backend.InitExtensionSystem(runExtDir, absDataDir, masterKey, []string{absDownloadsDir}); sysErr != nil {
+		log.Printf("Warning: Failed to initialize extension system: %v", sysErr)
 	} else {
 		log.Println("Extension system initialized successfully")
-		loaded, err := go_backend.LoadExtensionsFromDir(runExtDir)
-		if err != nil {
-			log.Printf("Warning: Failed to load extensions from %s: %v", runExtDir, err)
+		loaded, loadErr := backend.LoadExtensionsFromDir(runExtDir)
+		if loadErr != nil {
+			log.Printf("Warning: Failed to load extensions from %s: %v", runExtDir, loadErr)
 		} else {
 			log.Printf("Loaded extensions: %s", loaded)
-			for _, extID := range []string{"amazon", "apple-music", "deezer", "pandora", "qobuz-web", "soundcloud", "spotify-web", "tidal-web", "ytmusic-spotiflac"} {
-				if err := go_backend.SetExtensionEnabledByID(extID, true); err != nil {
-					log.Printf("Warning: Failed to enable extension %s: %v", extID, err)
+			startupExtIDs := []string{
+				"amazon",
+				"apple-music",
+				"beatport",
+				"bugs-music",
+				"deezer",
+				"genie-music",
+				"jellyfin",
+				"jiosaavn",
+				"melon-music",
+				"qobuz-web",
+				"soundcloud",
+				"spotify-web",
+				"tidal-web",
+				"ytmusic-spotiflac",
+			}
+			if installed, instErr := backend.GetInstalledExtensions(); instErr == nil && len(installed) > 0 {
+				startupExtIDs = startupExtIDs[:0]
+				for _, ext := range installed {
+					if ext.ID != "" {
+						startupExtIDs = append(startupExtIDs, ext.ID)
+					}
+				}
+			}
+			for _, extID := range startupExtIDs {
+				if enErr := backend.SetExtensionEnabled(extID, true); enErr != nil {
+					log.Printf("Warning: Failed to enable extension %s: %v", extID, enErr)
 				} else {
 					log.Printf("Successfully enabled extension at startup: %s", extID)
 				}
 			}
 
-			// Configure default fallback priorities to support automatic multi-provider lossless downloads
-			defaultPriority := []string{"apple-music", "tidal-web", "qobuz-web", "deezer", "amazon", "ytmusic-spotiflac", "soundcloud", "pandora"}
+			// Apply dynamic runtime configurations from environment variables via encrypted extension settings
+			bootstrapExtensionConfigs()
+
+			// Configure default fallback priorities for multi-provider lossless downloads
+			defaultPriority := []string{
+				"tidal-web",
+				"qobuz-web",
+				"deezer",
+				"amazon",
+				"beatport",
+				"ytmusic-spotiflac",
+				"soundcloud",
+				"jiosaavn",
+			}
 			finalPriority := defaultPriority
 
 			if customPriorityStr := os.Getenv("FLACAPI_PROVIDER_PRIORITY"); customPriorityStr != "" {
@@ -182,51 +216,38 @@ func main() {
 				}
 			}
 
-			go_backend.SetProviderPriority(finalPriority)
-			go_backend.SetExtensionFallbackProviderIDs(finalPriority)
+			if prioErr := backend.SetProviderPriority(finalPriority); prioErr != nil {
+				log.Printf("Warning: Failed to set provider priority: %v", prioErr)
+			}
+			if fbErr := backend.SetDownloadFallbackExtensionIDs(finalPriority); fbErr != nil {
+				log.Printf("Warning: Failed to set download fallback IDs: %v", fbErr)
+			}
+			if metaPrioErr := backend.SetMetadataProviderPriority([]string{
+				"apple-music",
+				"spotify-web",
+				"deezer",
+				"tidal-web",
+				"qobuz-web",
+				"amazon",
+				"beatport",
+				"ytmusic-spotiflac",
+				"soundcloud",
+				"jiosaavn",
+				"bugs-music",
+				"melon-music",
+				"genie-music",
+			}); metaPrioErr != nil {
+				log.Printf("Warning: Failed to set metadata provider priority: %v", metaPrioErr)
+			}
 
-			// Dynamic configuration: synchronize extensions with the latest available cloud mirrors and configurations on startup
+			// Synchronize extensions with the latest available Mornye-Extension catalog on startup
 			if os.Getenv("FLACAPI_AUTO_UPDATE_EXTENSIONS") != "false" {
 				log.Println("Checking for updated extension payloads and refreshed mirror bundles from GitHub marketplace...")
 				autoUpdateExtensions(absDataDir)
 			}
 
 			// Background worker to monitor and output pending extension verification/CAPTCHA URLs to the terminal console
-			go func() {
-				printed := make(map[string]string)
-				ticker := time.NewTicker(2 * time.Second)
-				for range ticker.C {
-					rawJSON, err := go_backend.GetAllPendingAuthRequestsJSON()
-					if err != nil {
-						continue
-					}
-					var list []struct {
-						ExtensionID string `json:"extension_id"`
-						AuthURL     string `json:"auth_url"`
-					}
-					if err := json.Unmarshal([]byte(rawJSON), &list); err == nil {
-						for _, req := range list {
-							if printed[req.ExtensionID] != req.AuthURL {
-								log.Printf("\n[AUTHENTICATION REQUIRED] Extension '%s' requires verification.\nTo authenticate, please open this URL in your browser and complete the challenge:\n--> %s\n", req.ExtensionID, req.AuthURL)
-								printed[req.ExtensionID] = req.AuthURL
-							}
-						}
-						// Clear from printed map if the request is no longer pending (i.e. successfully authenticated)
-						for extID := range printed {
-							found := false
-							for _, req := range list {
-								if req.ExtensionID == extID {
-									found = true
-									break
-								}
-							}
-							if !found {
-								delete(printed, extID)
-							}
-						}
-					}
-				}
-			}()
+			go pollPendingAuthRequests()
 		}
 	}
 
@@ -247,73 +268,9 @@ func main() {
 	)
 
 	// Health check endpoint
-	r.Get("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
+	r.Get("/health", handleHealth)
 
-		type HealthResponse struct {
-			Status   string      `json:"status"`
-			Upstream interface{} `json:"upstream"`
-		}
-
-		res := HealthResponse{
-			Status: "ok",
-		}
-
-		// Query api.zarz.moe/v1/health with a 3-second timeout
-		client := http.Client{
-			Timeout: 3 * time.Second,
-		}
-		resp, err := client.Get("https://api.zarz.moe/v1/health")
-		if err != nil {
-			res.Upstream = map[string]interface{}{
-				"status": "offline",
-				"error":  err.Error(),
-			}
-		} else {
-			defer resp.Body.Close()
-			bodyBytes, readErr := io.ReadAll(resp.Body)
-			if readErr != nil {
-				res.Upstream = map[string]interface{}{
-					"status": "unhealthy",
-					"error":  fmt.Sprintf("failed to read response: %v", readErr),
-				}
-			} else {
-				var uMap map[string]interface{}
-				if unmarshalErr := json.Unmarshal(bodyBytes, &uMap); unmarshalErr == nil {
-					// Inject helper status key if not already defined (e.g. for maintenance responses)
-					if _, hasStatus := uMap["status"]; !hasStatus {
-						if resp.StatusCode == http.StatusServiceUnavailable {
-							uMap["status"] = "maintenance"
-						} else if resp.StatusCode != http.StatusOK {
-							uMap["status"] = "unhealthy"
-						} else {
-							uMap["status"] = "ok"
-						}
-					}
-					res.Upstream = uMap
-				} else {
-					// Fallback for non-JSON bodies (e.g. nginx error pages)
-					statusStr := "unhealthy"
-					if resp.StatusCode == http.StatusServiceUnavailable {
-						statusStr = "maintenance"
-					}
-					res.Upstream = map[string]interface{}{
-						"status": statusStr,
-						"error":  fmt.Sprintf("HTTP status %d: %s", resp.StatusCode, string(bodyBytes)),
-					}
-				}
-			}
-		}
-
-		respBytes, marshalErr := json.Marshal(res)
-		if marshalErr != nil {
-			_, _ = w.Write([]byte(`{"status":"ok","upstream":{"status":"unknown","error":"failed to marshal health response"}}`))
-			return
-		}
-		_, _ = w.Write(respBytes)
-	})
-
-	// API Routing
+	// API Routing (v2)
 	r.Route("/api/v1", func(r chi.Router) {
 		// Custom Extension Search
 		r.Post("/search", api.HandleCustomSearch)
@@ -325,16 +282,14 @@ func main() {
 		r.Get("/download/file", api.HandleDownloadFile)
 
 		// Item Progress Lifecycle
-		r.Post("/download/item/init", api.HandleInitItemProgress)
-		r.Post("/download/item/finish", api.HandleFinishItemProgress)
 		r.Post("/download/item/clear", api.HandleClearItemProgress)
 		r.Post("/download/item/cancel", api.HandleCancelDownload)
 
-		// Catalog & Availability
+		// Catalog & Resolution
 		r.Post("/catalog/availability", api.HandleCheckAvailability)
-		r.Post("/catalog/availability/platform", api.HandleCheckAvailabilityByPlatform)
 		r.Post("/catalog/resolve-id", api.HandleResolveID)
 		r.Post("/catalog/metadata", api.HandleGetProviderMetadata)
+		r.Post("/catalog/resolve-url", api.HandleResolveURL)
 
 		// Lyrics
 		r.Post("/lyrics/get", api.HandleGetLyrics)
@@ -370,17 +325,21 @@ func main() {
 			now := time.Now()
 			api.DownloadStates.Range(func(key, value interface{}) bool {
 				state := value.(*api.DownloadState)
-				// Clean up if the record is older than the configured retention threshold
-				if now.Sub(state.CreatedAt) > time.Duration(retentionHours)*time.Hour {
+				_, _, filePath, stagingDir, createdAt := state.Snapshot()
+				if now.Sub(createdAt) > time.Duration(retentionHours)*time.Hour {
 					log.Printf("[CleanupWorker] Purging expired download task %s", state.ItemID)
-					if state.FilePath != "" {
-						if _, err := os.Stat(state.FilePath); err == nil {
-							_ = os.Remove(state.FilePath)
+					if filePath != "" {
+						if _, statErr := os.Stat(filePath); statErr == nil {
+							_ = os.Remove(filePath)
+						}
+						if parentDir := filepath.Dir(filePath); parentDir != absDownloadsDir {
+							_ = os.Remove(parentDir)
 						}
 					}
-					// Also clean up request-scoped staging dir if it exists
-					stagingDir := filepath.Join(os.TempDir(), "spotiflac_staging", state.ItemID)
-					_ = os.RemoveAll(stagingDir)
+					if stagingDir != "" {
+						_ = os.RemoveAll(stagingDir)
+					}
+					_ = backend.ClearItemProgress(state.ItemID)
 
 					api.DownloadStates.Delete(key)
 				}
@@ -392,25 +351,106 @@ func main() {
 	// Start server in a goroutine
 	go func() {
 		log.Println("Starting FLAC API server on :8080")
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("ListenAndServe(): %v", err)
+		if serveErr := srv.ListenAndServe(); serveErr != nil && serveErr != http.ErrServerClosed {
+			log.Fatalf("ListenAndServe(): %v", serveErr)
 		}
 	}()
 
-	// Wait for interrupt signal to gracefully shutdown
+	// Wait for interrupt/SIGTERM signal to gracefully shutdown
 	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, os.Interrupt)
+	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
 	<-quit
 	log.Println("Shutting down server...")
 
-	// Create a context with timeout for shutdown
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		log.Fatalf("Server Shutdown:%v", err)
+	if shutErr := srv.Shutdown(ctx); shutErr != nil {
+		log.Fatalf("Server Shutdown: %v", shutErr)
 	}
+	_ = backend.CleanupExtensions()
 
 	log.Println("Server stopped")
+}
+
+func handleHealth(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+
+	type HealthResponse struct {
+		Status   string      `json:"status"`
+		Upstream interface{} `json:"upstream"`
+	}
+
+	res := HealthResponse{
+		Status: "ok",
+	}
+
+	client := http.Client{
+		Timeout: 3 * time.Second,
+	}
+	resp, err := client.Get("https://api.zarz.moe/v1/health")
+	if err != nil {
+		res.Upstream = map[string]interface{}{
+			"status": "offline",
+			"error":  err.Error(),
+		}
+	} else {
+		defer resp.Body.Close()
+		bodyBytes, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			res.Upstream = map[string]interface{}{
+				"status": "unhealthy",
+				"error":  fmt.Sprintf("failed to read response: %v", readErr),
+			}
+		} else {
+			var uMap map[string]interface{}
+			if unmarshalErr := json.Unmarshal(bodyBytes, &uMap); unmarshalErr == nil {
+				if _, hasStatus := uMap["status"]; !hasStatus {
+					if resp.StatusCode == http.StatusServiceUnavailable {
+						uMap["status"] = "maintenance"
+					} else if resp.StatusCode != http.StatusOK {
+						uMap["status"] = "unhealthy"
+					} else {
+						uMap["status"] = "ok"
+					}
+				}
+				res.Upstream = uMap
+			} else {
+				statusStr := "unhealthy"
+				if resp.StatusCode == http.StatusServiceUnavailable {
+					statusStr = "maintenance"
+				}
+				res.Upstream = map[string]interface{}{
+					"status": statusStr,
+					"error":  fmt.Sprintf("HTTP status %d: %s", resp.StatusCode, string(bodyBytes)),
+				}
+			}
+		}
+	}
+
+	respBytes, marshalErr := json.Marshal(res)
+	if marshalErr != nil {
+		_, _ = w.Write([]byte(`{"status":"ok","upstream":{"status":"unknown","error":"failed to marshal health response"}}`))
+		return
+	}
+	_, _ = w.Write(respBytes)
+}
+
+func pollPendingAuthRequests() {
+	printed := make(map[string]string)
+	ticker := time.NewTicker(2 * time.Second)
+	for range ticker.C {
+		for _, extID := range api.SignedSessionExtensions {
+			req, err := backend.GetExtensionPendingAuth(extID)
+			if err != nil || req == nil {
+				delete(printed, extID)
+				continue
+			}
+			if printed[extID] != req.AuthURL {
+				log.Printf("\n[AUTHENTICATION REQUIRED] Extension '%s' requires verification.\nTo authenticate, please open this URL in your browser and complete the challenge:\n--> %s\n", req.ExtensionID, req.AuthURL)
+				printed[extID] = req.AuthURL
+			}
+		}
+	}
 }
 
 func copyExtensions(srcDir, destDir string) error {
@@ -418,9 +458,32 @@ func copyExtensions(srcDir, destDir string) error {
 	if err != nil {
 		return err
 	}
+	preferred := make(map[string]bool)
 	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
 		lower := strings.ToLower(entry.Name())
-		if !entry.IsDir() && (strings.HasSuffix(lower, ".spotiflac-ext") || strings.HasSuffix(lower, ".sflx")) {
+		if strings.HasSuffix(lower, ".sflx") {
+			preferred[strings.TrimSuffix(lower, ".sflx")] = true
+		} else if strings.HasSuffix(lower, ".mornye-ext") {
+			preferred[strings.TrimSuffix(lower, ".mornye-ext")] = true
+		}
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		lower := strings.ToLower(entry.Name())
+		// Skip Python-only utilities bundle; Mornye's Rust runtime loads JS extensions only.
+		if lower == "utilities.sflx" {
+			continue
+		}
+		// Skip legacy .spotiflac-ext packages when a native .sflx or .mornye-ext bundle exists.
+		if strings.HasSuffix(lower, ".spotiflac-ext") && preferred[strings.TrimSuffix(lower, ".spotiflac-ext")] {
+			continue
+		}
+		if strings.HasSuffix(lower, ".sflx") || strings.HasSuffix(lower, ".mornye-ext") || strings.HasSuffix(lower, ".spotiflac-ext") {
 			srcFile := filepath.Join(srcDir, entry.Name())
 			destFile := filepath.Join(destDir, entry.Name())
 			if err := copyFile(srcFile, destFile); err != nil {
@@ -431,48 +494,35 @@ func copyExtensions(srcDir, destDir string) error {
 	return nil
 }
 
-// storeExtensionResponse defines the internal extension metadata received from the store registry
-type storeExtensionResponse struct {
-	ID               string `json:"id"`
-	DisplayName      string `json:"display_name"`
-	Version          string `json:"version"`
-	IsInstalled      bool   `json:"is_installed"`
-	HasUpdate        bool   `json:"has_update"`
-	InstalledVersion string `json:"installed_version"`
-}
-
-// autoUpdateExtensions contacts the central community repository on launch to ensure absolute current delivery mirrors
 func autoUpdateExtensions(absDataDir string) {
-	// Ensure underlying store instance is registered with the persistent backend prior to polling
-	_ = go_backend.InitExtensionStoreJSON(absDataDir)
-
-	// Set the official centralized extension repository (Standard SpotiFLAC Mobile defaults)
-	defaultRepo := "https://github.com/spotiflacapp/SpotiFLAC-Extension"
-	if customRepo := os.Getenv("FLACAPI_EXTENSION_STORE_URL"); customRepo != "" {
-		defaultRepo = customRepo
-	}
-
-	if err := go_backend.SetStoreRegistryURLJSON(defaultRepo); err != nil {
-		log.Printf("[ExtensionSync] Failed to establish store reference: %v", err)
+	if err := backend.InitExtensionRepo(absDataDir); err != nil {
+		log.Printf("[ExtensionSync] Failed to initialize repository client: %v", err)
 		return
 	}
 
-	// Force a live poll to calculate current state against registry delta
-	resJSON, err := go_backend.GetStoreExtensionsJSON(true)
+	defaultRepo := "https://github.com/mornyeapp/Mornye-Extension"
+	if customRepo := strings.TrimSpace(os.Getenv("FLACAPI_EXTENSION_STORE_URL")); customRepo != "" {
+		defaultRepo = customRepo
+	}
+
+	resolvedURL, err := backend.ResolveRepoRegistryURL(defaultRepo)
+	if err != nil {
+		log.Printf("[ExtensionSync] Failed to resolve store registry URL %s: %v", defaultRepo, err)
+		return
+	}
+	if setErr := backend.SetRepoRegistryURLs([]string{resolvedURL}); setErr != nil {
+		log.Printf("[ExtensionSync] Failed to configure store registry URL: %v", setErr)
+		return
+	}
+
+	catalog, err := backend.GetRepoCatalog(true)
 	if err != nil {
 		log.Printf("[ExtensionSync] Network synchronization failed, deferring to cached packages: %v", err)
 		return
 	}
 
-	var extensions []storeExtensionResponse
-	if err := json.Unmarshal([]byte(resJSON), &extensions); err != nil {
-		log.Printf("[ExtensionSync] Encountered invalid catalog format: %v", err)
-		return
-	}
-
-	// Construct unique temporary directory in system temp pool for secure artifact extraction
-	tempDir := filepath.Join(os.TempDir(), "spotiflac_extension_sync_tmp")
-	_ = os.RemoveAll(tempDir) // Flush previous leftover buffers
+	tempDir := filepath.Join(os.TempDir(), "mornye_extension_sync_tmp")
+	_ = os.RemoveAll(tempDir)
 	if err := os.MkdirAll(tempDir, 0755); err != nil {
 		log.Printf("[ExtensionSync] Local staging access denied: %v", err)
 		return
@@ -480,19 +530,17 @@ func autoUpdateExtensions(absDataDir string) {
 	defer os.RemoveAll(tempDir)
 
 	var upgradesPerformed int
-	for _, ext := range extensions {
+	for _, ext := range catalog.Extensions {
 		if ext.IsInstalled && ext.HasUpdate {
 			log.Printf("[ExtensionSync] Identified active patch for %s: [v%s -> v%s]", ext.DisplayName, ext.InstalledVersion, ext.Version)
 
-			// Stream latest package from repository pool
-			filePath, err := go_backend.DownloadStoreExtensionJSON(ext.ID, tempDir)
+			filePath, err := backend.DownloadRepoExtension(ext.ID, tempDir, ext.RegistryURL)
 			if err != nil {
 				log.Printf("[ExtensionSync] Transfer aborted for %s: %v", ext.DisplayName, err)
 				continue
 			}
 
-			// Commit overwrite directly to live environment context
-			if _, err := go_backend.UpgradeExtensionFromPath(filePath); err != nil {
+			if _, err := backend.UpgradeExtension(filePath); err != nil {
 				log.Printf("[ExtensionSync] Environment commit failed for %s: %v", ext.DisplayName, err)
 				continue
 			}
@@ -524,42 +572,57 @@ func copyFile(src, dest string) error {
 	return err
 }
 
-// bootstrapExtensionConfigs synchronizes secure external environmental config declarations into extension-specific filesystem store.
-func bootstrapExtensionConfigs(dataDir string) {
-	// 1. Apple Music - Dynamic Security Credentials
-	appleKey := strings.TrimSpace(os.Getenv("FLACAPI_APPLE_PROXY_KEY"))
-	if appleKey != "" {
-		updateExtensionSetting(dataDir, "apple-music", "proxyApiKey", appleKey)
+func bootstrapExtensionConfigs() {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("FLACAPI_ALLOW_PRIVATE_NETWORK")), "true") {
+		if err := backend.SetAllowPrivateNetwork(true); err != nil {
+			log.Printf("Warning: Failed to enable private network access: %v", err)
+		}
+		_ = backend.SetNetworkCompatibilityOptions(true, false)
 	}
 
-	// 2. Tidal Web - Personalized Endpoint Mirroring
-	tidalMirror := strings.TrimSpace(os.Getenv("FLACAPI_TIDAL_MIRROR_URL"))
-	tidalToken := strings.TrimSpace(os.Getenv("FLACAPI_TIDAL_TOKEN"))
-	if tidalMirror != "" {
-		updateExtensionSetting(dataDir, "tidal-web", "downloadApiUrl", tidalMirror)
+	tidalUpdates := make(map[string]any)
+	if tidalMirror := strings.TrimSpace(os.Getenv("FLACAPI_TIDAL_MIRROR_URL")); tidalMirror != "" {
+		tidalUpdates["downloadApiUrl"] = tidalMirror
 	}
-	if tidalToken != "" {
-		updateExtensionSetting(dataDir, "tidal-web", "publicToken", tidalToken)
+	if tidalToken := strings.TrimSpace(os.Getenv("FLACAPI_TIDAL_TOKEN")); tidalToken != "" {
+		tidalUpdates["publicToken"] = tidalToken
+	}
+	if tidalCustom := strings.TrimSpace(os.Getenv("FLACAPI_TIDAL_CUSTOM_ENDPOINT")); tidalCustom != "" {
+		tidalUpdates["customEndpoint"] = tidalCustom
+	}
+	if len(tidalUpdates) > 0 {
+		applyExtensionSettingMap("tidal-web", tidalUpdates)
+	}
+
+	qobuzUpdates := make(map[string]any)
+	if qobuzCustom := strings.TrimSpace(os.Getenv("FLACAPI_QOBUZ_CUSTOM_ENDPOINT")); qobuzCustom != "" {
+		qobuzUpdates["customEndpoint"] = qobuzCustom
+	}
+	if qobuzKey := strings.TrimSpace(os.Getenv("FLACAPI_QOBUZ_CUSTOM_API_KEY")); qobuzKey != "" {
+		qobuzUpdates["customEndpointApiKey"] = qobuzKey
+	}
+	if len(qobuzUpdates) > 0 {
+		applyExtensionSettingMap("qobuz-web", qobuzUpdates)
+	}
+
+	amazonUpdates := make(map[string]any)
+	if amazonCustom := strings.TrimSpace(os.Getenv("FLACAPI_AMAZON_CUSTOM_ENDPOINT")); amazonCustom != "" {
+		amazonUpdates["customEndpoint"] = amazonCustom
+	}
+	if amazonToken := strings.TrimSpace(os.Getenv("FLACAPI_AMAZON_CUSTOM_TOKEN")); amazonToken != "" {
+		amazonUpdates["customEndpointApiKey"] = amazonToken
+	}
+	if len(amazonUpdates) > 0 {
+		applyExtensionSettingMap("amazon", amazonUpdates)
 	}
 }
 
-// updateExtensionSetting handles secure transactional merge of individual dynamic key mappings into core static setting manifest.
-func updateExtensionSetting(dataDir, extID, key string, val interface{}) {
-	targetPath := filepath.Join(dataDir, extID, "settings.json")
-	_ = os.MkdirAll(filepath.Dir(targetPath), 0755)
-
-	// Read existing configuration frame to preserve tangential local overrides
-	configMap := map[string]interface{}{"_enabled": true}
-	if rawBytes, err := os.ReadFile(targetPath); err == nil {
-		_ = json.Unmarshal(rawBytes, &configMap)
+func applyExtensionSettingMap(extID string, updates map[string]any) {
+	if err := backend.MergeExtensionSettings(extID, updates); err != nil {
+		log.Printf("Warning: Failed to apply dynamic settings to '%s': %v", extID, err)
+		return
 	}
-
-	// Overwrite discrete target binding
-	configMap[key] = val
-
-	// Safely persist final resolved manifest back to state store
-	finalOutput, _ := json.MarshalIndent(configMap, "", "  ")
-	if err := os.WriteFile(targetPath, finalOutput, 0644); err == nil {
-		log.Printf("Bootstrapped dynamic setting [%s] into runtime config for '%s'.", key, extID)
+	for k := range updates {
+		log.Printf("Bootstrapped dynamic setting [%s] into encrypted config for '%s'.", k, extID)
 	}
 }

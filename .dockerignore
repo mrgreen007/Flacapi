@@ -1,15 +1,16 @@
 # Local binaries and build outputs
-flacapi
-flacapi.exe
-bin/
+/flacapi
+/flacapi.exe
+/bin/
 *.exe
 *.so
 *.dll
 *.dylib
+/internal/rust_backend/target/
 
 # Local databases and downloaded tracks
-data/
-downloads/
+/data/
+/downloads/
 
 # Version control and IDE metadata
 .git/

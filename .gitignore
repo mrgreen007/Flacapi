@@ -1,16 +1,17 @@
 # Binaries and executables
-flacapi
-flacapi.exe
+/flacapi
+/flacapi.exe
 *.exe
 *.exe~
 *.dll
 *.so
 *.dylib
-bin/
+/bin/
+/internal/rust_backend/target/
 
 # Local data and cache
-data/
-downloads/
+/data/
+/downloads/
 
 # IDEs and Editors
 .vscode/

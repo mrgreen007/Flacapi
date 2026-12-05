@@ -1,39 +1,40 @@
-# ---- Build stage ----
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
+# ---- Rust backend stage ----
+FROM rust:bookworm AS rust-builder
+WORKDIR /app/internal/rust_backend
+
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential pkg-config clang libclang-dev && rm -rf /var/lib/apt/lists/*
+
+COPY internal/rust_backend ./
+RUN cargo build --release --locked -p mornye-desktop
+
+
+# ---- Go build stage ----
+FROM golang:1.26-bookworm AS go-builder
 WORKDIR /app
 
-# Install git and build dependencies
-RUN apk add --no-cache git build-base
-
-# Copy go module files and download dependencies
 COPY go.mod go.sum ./
-COPY internal/go_backend ./internal/go_backend
 RUN go mod download
 
-# Copy source files
-COPY . .
+COPY cmd ./cmd
+COPY internal/api ./internal/api
+COPY internal/backend ./internal/backend
 
-# Build the server binary
-ARG TARGETOS TARGETARCH
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags="-s -w" -o bin/flacapi ./cmd/server
+RUN CGO_ENABLED=1 go build -ldflags="-s -w" -o bin/flacapi ./cmd/server
 
 
 # ---- Runtime stage ----
-FROM alpine:3.20
+FROM debian:bookworm-slim
 
-# Install runtime dependencies (ffmpeg is required for ALAC to FLAC transcode and cover art embedding)
-RUN apk add --no-cache ffmpeg
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates && rm -rf /var/lib/apt/lists/*
 
-# Create a non-root group and user
-RUN addgroup -S app && adduser -S -G app app
+RUN groupadd -r app && useradd -r -g app -m app
 WORKDIR /app
 
-# Copy executable and extensions
-COPY --from=builder /app/bin/flacapi ./flacapi
-COPY --from=builder /app/extensions ./extensions
+COPY --from=go-builder /app/bin/flacapi ./flacapi
+COPY --from=rust-builder /app/internal/rust_backend/target/release/libmornye_desktop.so /usr/local/lib/libmornye_desktop.so
+COPY extensions ./extensions
 
-# Create default directories and adjust permissions
-RUN mkdir -p data downloads && chown -R app:app data downloads /app
+RUN ldconfig && mkdir -p data downloads && chown -R app:app data downloads /app
 
 USER app
 EXPOSE 8080
@@ -42,9 +43,14 @@ ENV FLACAPI_CONVERSION_STRATEGY=ORIGINAL
 ENV FLACAPI_AUTO_UPDATE_EXTENSIONS=true
 ENV FLACAPI_EXTENSION_STORE_URL=
 ENV FLACAPI_PROVIDER_PRIORITY=
-ENV FLACAPI_APPLE_PROXY_KEY=
+ENV FLACAPI_ALLOW_PRIVATE_NETWORK=false
 ENV FLACAPI_TIDAL_MIRROR_URL=
 ENV FLACAPI_TIDAL_TOKEN=
+ENV FLACAPI_TIDAL_CUSTOM_ENDPOINT=
+ENV FLACAPI_QOBUZ_CUSTOM_ENDPOINT=
+ENV FLACAPI_QOBUZ_CUSTOM_API_KEY=
+ENV FLACAPI_AMAZON_CUSTOM_ENDPOINT=
+ENV FLACAPI_AMAZON_CUSTOM_TOKEN=
 ENV FLACAPI_RETENTION_HOURS=2
 
 ENTRYPOINT ["./flacapi"]

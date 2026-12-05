@@ -2,7 +2,9 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	gb "github.com/zarz/spotiflac_android/go_backend"
+	"sabuj.in/flacapi/internal/backend"
 )
 
 func TestSafePath(t *testing.T) {
@@ -21,13 +23,11 @@ func TestSafePath(t *testing.T) {
 	}
 	defer os.RemoveAll(tempDir)
 
-	// Save original and restore at end
 	originalDataDir := DataDir
 	defer func() { DataDir = originalDataDir }()
 
 	DataDir = tempDir
 
-	// Test valid relative path
 	p, err := SafePath("song.flac")
 	if err != nil {
 		t.Errorf("Unexpected error for valid relative path: %v", err)
@@ -39,7 +39,6 @@ func TestSafePath(t *testing.T) {
 		t.Errorf("Expected path %s, got %s", absExpected, absP)
 	}
 
-	// Test valid absolute path inside boundary
 	p2, err := SafePath(filepath.Join(tempDir, "subdir", "song.flac"))
 	if err != nil {
 		t.Errorf("Unexpected error for valid absolute path: %v", err)
@@ -51,50 +50,103 @@ func TestSafePath(t *testing.T) {
 		t.Errorf("Expected path %s, got %s", absExpected2, absP2)
 	}
 
-	// Test path traversal rejection (relative)
 	_, err = SafePath("../outside.flac")
 	if err == nil {
 		t.Error("Expected error for relative path traversal, but got none")
 	}
 
-	// Test path traversal rejection (absolute)
 	_, err = SafePath(filepath.Join(tempDir, "..", "outside.flac"))
 	if err == nil {
 		t.Error("Expected error for absolute path traversal, but got none")
 	}
 }
 
-func TestHandleInitItemProgress(t *testing.T) {
-	reqBody := `{"itemId":"test-item"}`
-	req := httptest.NewRequest("POST", "/api/v1/download/item/init", bytes.NewBufferString(reqBody))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
+func TestHandleDownloadByStrategyValidation(t *testing.T) {
+	origInstalled := getInstalledExtensions
+	defer func() { getInstalledExtensions = origInstalled }()
 
-	HandleInitItemProgress(w, req)
-
-	resp := w.Result()
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("Expected 200, got %d", resp.StatusCode)
+	getInstalledExtensions = func() ([]backend.InstalledExtension, error) {
+		return []backend.InstalledExtension{
+			{ID: "apple-music", Enabled: true, HasMetadataProvider: true, HasLyricsProvider: true, HasDownloadProvider: false},
+			{ID: "tidal-web", Enabled: true, HasMetadataProvider: true, HasDownloadProvider: true},
+			{ID: "deezer", Enabled: false, HasMetadataProvider: true, HasDownloadProvider: true},
+		}, nil
 	}
 
-	var res map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
-		t.Fatalf("Failed to decode response: %v", err)
+	// 1. Missing track identification
+	{
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/download/strategy", bytes.NewBufferString(`{"quality":"LOSSLESS"}`))
+		w := httptest.NewRecorder()
+		HandleDownloadByStrategy(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("Expected 400 for missing track fields, got %d", w.Code)
+		}
 	}
-	if res["success"] != true {
-		t.Errorf("Expected success to be true, got %v", res["success"])
+
+	// 2. Non-download provider rejected cleanly in v2
+	{
+		body := `{"track_name":"Test","artist_name":"Artist","service":"apple-music"}`
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/download/strategy", bytes.NewBufferString(body))
+		w := httptest.NewRecorder()
+		HandleDownloadByStrategy(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("Expected 400 for non-download service apple-music, got %d", w.Code)
+		}
+	}
+
+	// 3. Unknown and disabled providers rejected cleanly in v2
+	{
+		body := `{"track_name":"Test","artist_name":"Artist","service":"pandora"}`
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/download/strategy", bytes.NewBufferString(body))
+		w := httptest.NewRecorder()
+		HandleDownloadByStrategy(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("Expected 400 for unknown service pandora, got %d", w.Code)
+		}
+	}
+	{
+		body := `{"track_name":"Test","artist_name":"Artist","service":"deezer"}`
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/download/strategy", bytes.NewBufferString(body))
+		w := httptest.NewRecorder()
+		HandleDownloadByStrategy(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("Expected 400 for disabled service deezer, got %d", w.Code)
+		}
+	}
+
+	// 4. Path-traversal item_id rejected and duplicate active item_id rejected with 409
+	{
+		body := `{"track_name":"Test","artist_name":"Artist","item_id":"../../evil"}`
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/download/strategy", bytes.NewBufferString(body))
+		w := httptest.NewRecorder()
+		HandleDownloadByStrategy(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("Expected 400 for unsafe item_id, got %d", w.Code)
+		}
+	}
+	{
+		DownloadStates.Store("active-dup-item", &DownloadState{ItemID: "active-dup-item", Status: statusDownloading})
+		defer DownloadStates.Delete("active-dup-item")
+		body := `{"track_name":"Test","artist_name":"Artist","item_id":"active-dup-item"}`
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/download/strategy", bytes.NewBufferString(body))
+		w := httptest.NewRecorder()
+		HandleDownloadByStrategy(w, req)
+		if w.Code != http.StatusConflict {
+			t.Errorf("Expected 409 for duplicate active item_id, got %d", w.Code)
+		}
 	}
 }
 
-func TestHandleGetDownloadProgressFiltered(t *testing.T) {
+func TestHandleGetDownloadProgressLocalState(t *testing.T) {
 	itemID := "test-progress-item"
 	DownloadStates.Store(itemID, &DownloadState{
 		ItemID:    itemID,
-		Status:    "finalizing",
+		Status:    statusFinalizing,
 		CreatedAt: time.Now(),
 	})
+	defer DownloadStates.Delete(itemID)
 
-	req := httptest.NewRequest("GET", "/api/v1/download/progress?itemId="+itemID, nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/download/progress?itemId="+itemID, nil)
 	w := httptest.NewRecorder()
 
 	HandleGetDownloadProgress(w, req)
@@ -112,93 +164,153 @@ func TestHandleGetDownloadProgressFiltered(t *testing.T) {
 	if res["item_id"] != itemID {
 		t.Errorf("Expected item_id %s, got %v", itemID, res["item_id"])
 	}
-	if res["status"] != "finalizing" {
+	if res["status"] != statusFinalizing {
 		t.Errorf("Expected status 'finalizing', got %v", res["status"])
+	}
+	if res["progress"] != 100.0 {
+		t.Errorf("Expected progress 100.0, got %v", res["progress"])
 	}
 }
 
-func TestHandleProgressEndpointsNormalization(t *testing.T) {
+func TestHandleProgressDeltaWithSimulatedBackendEvents(t *testing.T) {
 	itemID := "test-norm-item"
-
+	failedID := "test-failed-item"
 	DownloadStates.Store(itemID, &DownloadState{
 		ItemID: itemID,
-		Status: "downloading",
+		Status: statusDownloading,
+	})
+	DownloadStates.Store(failedID, &DownloadState{
+		ItemID: failedID,
+		Status: statusFailed,
 	})
 	defer DownloadStates.Delete(itemID)
+	defer DownloadStates.Delete(failedID)
 
-	gb.InitItemProgress(itemID)
-	gb.SetItemProgress(itemID, 0.455342, 455342, 1000000)
-	gb.SetItemBytesReceivedWithSpeed(itemID, 455342, 2.436)
+	backend.ApplyProgressDeltaForTest(backend.ProgressDelta{
+		Seq:   42,
+		Reset: true,
+		Items: map[string]backend.ProgressItem{
+			itemID: {
+				ItemID:        itemID,
+				BytesReceived: 455342,
+				BytesTotal:    1000000,
+				Progress:      0.455342,
+				SpeedMbps:     2.436,
+				IsDownloading: true,
+				Status:        statusDownloading,
+			},
+			failedID: {
+				ItemID:   failedID,
+				Progress: 0.0,
+				Status:   statusFailed,
+			},
+		},
+	})
 
-	// Clean up after test
-	defer gb.ClearItemProgress(itemID)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/download/progress/delta?since=0", nil)
+	w := httptest.NewRecorder()
+	HandleGetAllDownloadProgressDelta(w, req)
 
-	// 1. Test Get Single Progress
-	{
-		req := httptest.NewRequest("GET", "/api/v1/download/progress?itemId="+itemID, nil)
-		w := httptest.NewRecorder()
-		HandleGetDownloadProgress(w, req)
-
-		resp := w.Result()
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("GET /progress failed: %d", resp.StatusCode)
-		}
-
-		var res map[string]interface{}
-		_ = json.NewDecoder(resp.Body).Decode(&res)
-
-		if p, ok := res["progress"].(float64); !ok || p != 45.5 {
-			t.Errorf("GET /progress: expected progress 45.5, got %v", res["progress"])
-		}
-
-		// Verify fields are omitted
-		if _, exists := res["bytes_total"]; exists {
-			t.Error("GET /progress: expected bytes_total to be omitted")
-		}
-		if _, exists := res["bytes_received"]; exists {
-			t.Error("GET /progress: expected bytes_received to be omitted")
-		}
-		if _, exists := res["speed_mbps"]; exists {
-			t.Error("GET /progress: expected speed_mbps to be omitted")
-		}
+	resp := w.Result()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /progress/delta failed: %d", resp.StatusCode)
 	}
 
+	var res struct {
+		Seq   int64                             `json:"seq"`
+		Items map[string]map[string]interface{} `json:"items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		t.Fatalf("decode delta: %v", err)
+	}
 
+	item, exists := res.Items[itemID]
+	if !exists {
+		t.Fatalf("GET /progress/delta: item %s not found in response", itemID)
+	}
+	if p, ok := item["progress"].(float64); !ok || p != 45.5 {
+		t.Errorf("GET /progress/delta: expected progress 45.5, got %v", item["progress"])
+	}
+	if sp, ok := item["speed_mbps"].(float64); !ok || sp != 2.4 {
+		t.Errorf("GET /progress/delta: expected speed_mbps 2.4, got %v", item["speed_mbps"])
+	}
+	if br, ok := item["bytes_received"].(float64); !ok || br != 455342 {
+		t.Errorf("GET /progress/delta: expected bytes_received 455342, got %v", item["bytes_received"])
+	}
+	if failedItem, ok := res.Items[failedID]; !ok || failedItem["progress"] != 0.0 {
+		t.Errorf("GET /progress/delta: failed item should stay at progress 0, got %+v", failedItem)
+	}
+}
 
-	// 3. Test Get Delta Download Progress
-	{
-		req := httptest.NewRequest("GET", "/api/v1/download/progress/delta?since=0", nil)
-		w := httptest.NewRecorder()
-		HandleGetAllDownloadProgressDelta(w, req)
+func TestHandleAuthCallbackSessionGrantNonce(t *testing.T) {
+	origInstalled := getInstalledExtensions
+	origPending := getExtensionPendingAuth
+	origComplete := completeSessionGrant
+	defer func() {
+		getInstalledExtensions = origInstalled
+		getExtensionPendingAuth = origPending
+		completeSessionGrant = origComplete
+	}()
 
-		resp := w.Result()
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("GET /progress/delta failed: %d", resp.StatusCode)
+	nonce := "random_32byte_nonce_AbCdEf12345"
+	getInstalledExtensions = func() ([]backend.InstalledExtension, error) {
+		return []backend.InstalledExtension{{ID: "tidal-web", Enabled: true}}, nil
+	}
+	getExtensionPendingAuth = func(extID string) (*backend.PendingAuthRequest, error) {
+		if extID == "tidal-web" {
+			return &backend.PendingAuthRequest{
+				ExtensionID: "tidal-web",
+				AuthURL:     "https://api.zarz.moe/v2/challenge?id=ch1&cb=mornye%3A%2F%2Fsession-grant%3Fcb_version%3Dv2grant%26state%3D" + nonce,
+				CallbackURL: "mornye://session-grant?state=" + nonce,
+			}, nil
 		}
+		return nil, nil
+	}
 
-		var res struct {
-			Items map[string]map[string]interface{} `json:"items"`
-		}
-		_ = json.NewDecoder(resp.Body).Decode(&res)
+	var gotExtID, gotGrant string
+	completeSessionGrant = func(extID, grant string) error {
+		gotExtID = extID
+		gotGrant = grant
+		return nil
+	}
 
-		item, exists := res.Items[itemID]
-		if !exists {
-			t.Fatalf("GET /progress/delta: item %s not found in response", itemID)
-		}
-		if p, ok := item["progress"].(float64); !ok || p != 45.5 {
-			t.Errorf("GET /progress/delta: expected progress 45.5, got %v", item["progress"])
-		}
+	body := `{"url":"mornye://session-grant?cb_version=v2grant&state=` + nonce + `&grant=gr_secret_token"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/callback", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	HandleAuthCallback(w, req)
 
-		// Verify fields are omitted
-		if _, exists := item["bytes_total"]; exists {
-			t.Error("GET /progress/delta: expected bytes_total to be omitted")
-		}
-		if _, exists := item["bytes_received"]; exists {
-			t.Error("GET /progress/delta: expected bytes_received to be omitted")
-		}
-		if _, exists := item["speed_mbps"]; exists {
-			t.Error("GET /progress/delta: expected speed_mbps to be omitted")
-		}
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for nonce grant, got %d (%s)", w.Code, w.Body.String())
+	}
+	if gotExtID != "tidal-web" || gotGrant != "gr_secret_token" {
+		t.Fatalf("expected CompleteExtensionSessionGrant(tidal-web, gr_secret_token), got (%q, %q)", gotExtID, gotGrant)
+	}
+}
+
+func TestValidationHandlers(t *testing.T) {
+	cases := []struct {
+		name    string
+		method  string
+		target  string
+		body    string
+		handler http.HandlerFunc
+	}{
+		{"availability missing ids", http.MethodPost, "/api/v1/catalog/availability", `{}`, HandleCheckAvailability},
+		{"resolve-url missing url", http.MethodPost, "/api/v1/catalog/resolve-url", `{}`, HandleResolveURL},
+		{"auth callback missing params", http.MethodGet, "/api/v1/auth/callback?url=mornye://session-grant?state=tidal-web", "", HandleAuthCallback},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.target, bytes.NewBufferString(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			tc.handler(w, req)
+			if w.Code != http.StatusBadRequest {
+				t.Errorf("%s: expected 400, got %d (%s)", tc.name, w.Code, w.Body.String())
+			}
+		})
 	}
 }
 
@@ -213,7 +325,6 @@ func TestDownloadStatesPersistence(t *testing.T) {
 	defer func() { DataDir = originalDataDir }()
 	DataDir = tempDir
 
-	// Ensure the sync.Map is empty initially
 	DownloadStates.Range(func(key, value interface{}) bool {
 		DownloadStates.Delete(key)
 		return true
@@ -221,79 +332,141 @@ func TestDownloadStatesPersistence(t *testing.T) {
 
 	now := time.Now().Round(time.Second)
 
-	// Create three sample states
-	// 1. Completed state
 	DownloadStates.Store("item-completed", &DownloadState{
 		ItemID:       "item-completed",
-		Status:       "completed",
+		Status:       statusCompleted,
 		FilePath:     filepath.Join(tempDir, "song.m4a"),
 		CreatedAt:    now,
 		LastAccessed: now,
 	})
-	// 2. Failed state
 	DownloadStates.Store("item-failed", &DownloadState{
 		ItemID:       "item-failed",
-		Status:       "failed",
+		Status:       statusFailed,
 		Error:        "some download error",
 		CreatedAt:    now,
 		LastAccessed: now,
 	})
-	// 3. Active/In-progress state (should be marked failed on load)
 	DownloadStates.Store("item-active", &DownloadState{
 		ItemID:       "item-active",
-		Status:       "downloading",
+		Status:       statusDownloading,
 		CreatedAt:    now,
 		LastAccessed: now,
 	})
 
-	// Save to disk
 	saveDownloadStates()
 
-	// Verify states file exists
 	filePath := filepath.Join(tempDir, "download_states.json")
 	if _, err := os.Stat(filePath); os.IsNotExist(err) {
 		t.Fatalf("download_states.json was not created on disk")
 	}
 
-	// Wipe states from memory
 	DownloadStates.Range(func(key, value interface{}) bool {
 		DownloadStates.Delete(key)
 		return true
 	})
 
-	// Load states back from disk
 	LoadDownloadStates()
 
-	// 1. Assert Completed state is restored correctly
 	if val, ok := DownloadStates.Load("item-completed"); !ok {
 		t.Error("Failed to restore completed task")
 	} else {
 		s := val.(*DownloadState)
-		if s.Status != "completed" || s.FilePath != filepath.Join(tempDir, "song.m4a") {
+		if s.Status != statusCompleted || s.FilePath != filepath.Join(tempDir, "song.m4a") {
 			t.Errorf("Completed task restored incorrectly: %+v", s)
 		}
 	}
 
-	// 2. Assert Failed state is restored correctly
 	if val, ok := DownloadStates.Load("item-failed"); !ok {
 		t.Error("Failed to restore failed task")
 	} else {
 		s := val.(*DownloadState)
-		if s.Status != "failed" || s.Error != "some download error" {
+		if s.Status != statusFailed || s.Error != "some download error" {
 			t.Errorf("Failed task restored incorrectly: %+v", s)
 		}
 	}
 
-	// 3. Assert Active state is transitioned to failed with interruption message
 	if val, ok := DownloadStates.Load("item-active"); !ok {
 		t.Error("Failed to restore active task")
 	} else {
 		s := val.(*DownloadState)
-		if s.Status != "failed" || !strings.Contains(s.Error, "interrupted") {
+		if s.Status != statusFailed || !strings.Contains(s.Error, "interrupted") {
 			t.Errorf("Active task was not correctly marked as failed: %+v", s)
 		}
 	}
 }
 
+func TestCoverURLEnrichmentFallback(t *testing.T) {
+	origISRC := searchDeezerByISRC
+	origSearch := customSearchExtension
+	defer func() {
+		searchDeezerByISRC = origISRC
+		customSearchExtension = origSearch
+	}()
 
+	// 1. Even when track_name and artist_name are provided, ISRC populates missing cover_url.
+	searchDeezerByISRC = func(_ context.Context, isrc, _ string) (string, error) {
+		if isrc == "INUM72501449" {
+			return `{"name":"KALYANI","artists":"ARJN","images":"https://cdn.example/kalyani.jpg"}`, nil
+		}
+		return "", fmt.Errorf("not found")
+	}
+	customSearchExtension = func(_ context.Context, _, _, _ string) (string, error) {
+		return "[]", nil
+	}
 
+	reqMap := map[string]interface{}{
+		"isrc":        "INUM72501449",
+		"track_name":  "KALYANI",
+		"artist_name": "ARJN",
+	}
+	enrichRequestMetadataFromISRC(context.Background(), reqMap)
+	if reqMap["cover_url"] != "https://cdn.example/kalyani.jpg" {
+		t.Fatalf("expected cover_url from ISRC lookup, got %v", reqMap["cover_url"])
+	}
+
+	// 2. When ISRC fails, falls back cleanly to search provider matching track & artist.
+	customSearchExtension = func(_ context.Context, providerID, _, _ string) (string, error) {
+		if providerID == "deezer" {
+			return `[{"name":"","artists":"","cover_url":"https://bad.example/empty.jpg"},{"name":"KALYANI","artists":"ARJN, KDS","cover_url":"https://cdn.example/search.jpg"}]`, nil
+		}
+		return "[]", nil
+	}
+	reqNoISRC := map[string]interface{}{
+		"track_name":  "KALYANI",
+		"artist_name": "ARJN",
+	}
+	enrichRequestMetadataFromISRC(context.Background(), reqNoISRC)
+	if reqNoISRC["cover_url"] != "https://cdn.example/search.jpg" {
+		t.Fatalf("expected cover_url from search fallback, got %v", reqNoISRC["cover_url"])
+	}
+}
+
+func TestDownloadCoverTempFileDetection(t *testing.T) {
+	pngHeader := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 1}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngHeader)
+	}))
+	defer srv.Close()
+
+	basePath := filepath.Join(t.TempDir(), "track.flac")
+	coverPath := downloadCoverTempFile(basePath, srv.URL)
+	if coverPath == "" {
+		t.Fatal("expected downloaded temp cover path")
+	}
+	defer os.Remove(coverPath)
+
+	if filepath.Ext(coverPath) != ".png" {
+		t.Fatalf("expected .png extension from content sniffing, got %s", coverPath)
+	}
+
+	// Non-image HTML response should be rejected instead of passed to ffmpeg.
+	htmlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("<html><body>blocked</body></html>"))
+	}))
+	defer htmlSrv.Close()
+	if bad := downloadCoverTempFile(basePath, htmlSrv.URL); bad != "" {
+		_ = os.Remove(bad)
+		t.Fatalf("expected non-image cover response to be rejected, got %s", bad)
+	}
+}

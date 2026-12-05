@@ -1,17 +1,16 @@
-version: "3.8"
-
 services:
   flacapi:
     image: ghcr.io/mrgreen007/flacapi:latest
     ports:
       - "8080:8080"
     volumes:
-      - ./data:/app/data                  # app internal databases and state
+      - ./data:/app/data                  # app internal databases, master key, and encrypted extension state
       - ./downloads:/app/downloads        # clean output folder for user downloads
       - ./extensions:/app/extensions      # persist extensions and support auto-updates
     environment:
-      - FLACAPI_CONVERSION_STRATEGY=ORIGINAL    # Set to FORCE_FLAC to normalize all downloads to .flac
+      - FLACAPI_CONVERSION_STRATEGY=ORIGINAL    # Set to FORCE_FLAC to normalize lossless ALAC downloads to .flac
       - FLACAPI_AUTO_UPDATE_EXTENSIONS=true     # Disable if container lacks external net access
       - FLACAPI_RETENTION_HOURS=2               # Keep completed files for 2 hours before purging
-      # - FLACAPI_PROVIDER_PRIORITY=apple-music,tidal-web,qobuz-web,deezer,amazon
+      # - FLACAPI_PROVIDER_PRIORITY=tidal-web,qobuz-web,deezer,amazon,beatport,ytmusic-spotiflac,soundcloud,jiosaavn
+      # - FLACAPI_MASTER_KEY=                   # Optional 32-byte base64 key (auto-generated in data/.master_key if unset)
     restart: unless-stopped
